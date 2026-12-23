@@ -6927,6 +6927,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "custodex-extension"
+version = "0.0.0"
+dependencies = [
+ "codex-extension-api",
+]
+
+[[package]]
 name = "darling"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"

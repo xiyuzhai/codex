@@ -73,3 +73,17 @@ git push origin main
 ```
 
 `upstream` → `git@github.com:openai/codex.git`, `origin` → your fork.
+
+## codex-restricted
+
+The [restricted runner](restricted/README.md) is a separate binary under
+`custodex/restricted`. It imports the upstream streaming patch parser by
+source path. The regular CLI and app server keep their standard behavior.
+
+Compared with upstream main, the only upstream-owned files changed are
+`codex-rs/Cargo.toml` and `codex-rs/Cargo.lock`. The setup branch supplied
+the custodex member glob and the extension lock entry. The restricted branch
+excludes its nested workspace from that glob so the smaller audited dependency
+set can be built with its own lockfile. The merge keeps the extension entry in
+upstream's current lockfile. No core, protocol, app-server or TUI edits.
+Recheck the streaming parser interface and local patch types on each sync.
