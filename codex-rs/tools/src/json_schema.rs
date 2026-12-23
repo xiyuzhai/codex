@@ -1,453 +1,208 @@
-use serde::Deserialize;
-use serde::Serialize;
+//! Parse catalog overrides and normalize external tool schemas with their size policy.
+
+mod compaction;
+mod traversal;
+mod types;
+
+pub use types::AdditionalProperties;
+pub(crate) use types::CodeModeSchemaHint;
+pub use types::JsonSchema;
+pub use types::JsonSchemaPrimitiveType;
+pub use types::JsonSchemaType;
+
+use compaction::DEFAULT_COMPACT_TOOL_SCHEMA_BYTES;
+use compaction::compact_large_tool_schema;
+use traversal::DefinitionTraversal;
+use traversal::for_each_schema_child;
+
 use serde_json::Value as JsonValue;
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 const DEFINITION_TABLE_KEYS: [&str; 2] = ["$defs", "definitions"];
-const SCHEMA_CHILD_KEYS: [&str; 2] = ["items", "anyOf"];
+const SCHEMA_CHILD_KEYS: [&str; 4] = ["items", "anyOf", "oneOf", "allOf"];
+const COMPOSITION_SCHEMA_KEYS: [&str; 3] = ["anyOf", "oneOf", "allOf"];
 
-/// Primitive JSON Schema type names we support in tool definitions.
-///
-/// This mirrors the OpenAI Structured Outputs subset for JSON Schema `type`:
-/// string, number, boolean, integer, object, array, and null.
-/// Keywords such as `enum`, `const`, and `anyOf` are modeled separately.
-/// See <https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas>.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum JsonSchemaPrimitiveType {
-    String,
-    Number,
-    Boolean,
-    Integer,
-    Object,
-    Array,
-    Null,
+/// Responses only follows properties and items when selecting values to encrypt.
+pub fn has_encrypted_arguments(schema: &serde_json::Map<String, JsonValue>) -> bool {
+    let encrypted = |value: &JsonValue| value.as_object().is_some_and(has_encrypted_arguments);
+    schema.get("encrypted").and_then(JsonValue::as_bool) == Some(true)
+        || schema.get("items").is_some_and(encrypted)
+        || schema
+            .get("properties")
+            .and_then(JsonValue::as_object)
+            .is_some_and(|properties| properties.values().any(encrypted))
 }
 
-/// JSON Schema `type` supports either a single type name or a union of names.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(untagged)]
-pub enum JsonSchemaType {
-    Single(JsonSchemaPrimitiveType),
-    Multiple(Vec<JsonSchemaPrimitiveType>),
+/// Reject encryption markers lost during normalization or compaction.
+fn preserves_encryption(original: &JsonValue, normalized: &JsonValue) -> bool {
+    let Some(schema) = original.as_object() else {
+        return true;
+    };
+    if schema.get("encrypted").and_then(JsonValue::as_bool) == Some(true) {
+        return normalized.get("encrypted").and_then(JsonValue::as_bool) == Some(true);
+    }
+    schema
+        .iter()
+        .all(|(key, value)| match (key.as_str(), value) {
+            ("properties", JsonValue::Object(properties)) => properties
+                .iter()
+                .all(|(name, child)| preserves_encryption(child, &normalized["properties"][name])),
+            ("items", JsonValue::Object(_)) => preserves_encryption(value, &normalized["items"]),
+            _ => true,
+        })
 }
 
-/// Generic JSON-Schema subset needed for our tool definitions.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct JsonSchema {
-    #[serde(rename = "$ref", skip_serializing_if = "Option::is_none")]
-    pub schema_ref: Option<String>,
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub schema_type: Option<JsonSchemaType>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// Responses-only marker for reviewed encrypted tool parameters.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub encrypted: Option<bool>,
-    #[serde(rename = "enum", skip_serializing_if = "Option::is_none")]
-    pub enum_values: Option<Vec<JsonValue>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub items: Option<Box<JsonSchema>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub properties: Option<BTreeMap<String, JsonSchema>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub required: Option<Vec<String>>,
-    #[serde(
-        rename = "additionalProperties",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub additional_properties: Option<AdditionalProperties>,
-    #[serde(rename = "anyOf", skip_serializing_if = "Option::is_none")]
-    pub any_of: Option<Vec<JsonSchema>>,
-    #[serde(rename = "$defs", skip_serializing_if = "Option::is_none")]
-    pub defs: Option<BTreeMap<String, JsonSchema>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub definitions: Option<BTreeMap<String, JsonSchema>>,
-}
-
-impl JsonSchema {
-    /// Construct a scalar/object/array schema with a single JSON Schema type.
-    fn typed(schema_type: JsonSchemaPrimitiveType, description: Option<String>) -> Self {
-        Self {
-            schema_type: Some(JsonSchemaType::Single(schema_type)),
-            description,
-            ..Default::default()
-        }
+/// Parse catalog parameters without normalization or compaction.
+/// Consumers own fallback and transport-specific requirements.
+pub fn parse_catalog_tool_parameters(parameters: &str) -> Result<JsonSchema, &'static str> {
+    let parameters: JsonValue =
+        serde_json::from_str(parameters).map_err(|_| "schema is not valid JSON")?;
+    if !parameters.is_object() || parameters["type"] != "object" {
+        return Err("schema must declare an object type");
     }
-
-    pub fn any_of(variants: Vec<JsonSchema>, description: Option<String>) -> Self {
-        Self {
-            description,
-            any_of: Some(variants),
-            ..Default::default()
-        }
-    }
-
-    pub fn boolean(description: Option<String>) -> Self {
-        Self::typed(JsonSchemaPrimitiveType::Boolean, description)
-    }
-
-    pub fn string(description: Option<String>) -> Self {
-        Self::typed(JsonSchemaPrimitiveType::String, description)
-    }
-
-    pub fn with_encrypted(mut self) -> Self {
-        self.encrypted = Some(true);
-        self
-    }
-
-    pub fn number(description: Option<String>) -> Self {
-        Self::typed(JsonSchemaPrimitiveType::Number, description)
-    }
-
-    pub fn integer(description: Option<String>) -> Self {
-        Self::typed(JsonSchemaPrimitiveType::Integer, description)
-    }
-
-    pub fn null(description: Option<String>) -> Self {
-        Self::typed(JsonSchemaPrimitiveType::Null, description)
-    }
-
-    pub fn string_enum(values: Vec<JsonValue>, description: Option<String>) -> Self {
-        Self {
-            schema_type: Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::String)),
-            description,
-            enum_values: Some(values),
-            ..Default::default()
-        }
-    }
-
-    pub fn array(items: JsonSchema, description: Option<String>) -> Self {
-        Self {
-            schema_type: Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::Array)),
-            description,
-            items: Some(Box::new(items)),
-            ..Default::default()
-        }
-    }
-
-    pub fn object(
-        properties: BTreeMap<String, JsonSchema>,
-        required: Option<Vec<String>>,
-        additional_properties: Option<AdditionalProperties>,
-    ) -> Self {
-        Self {
-            schema_type: Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::Object)),
-            properties: Some(properties),
-            required,
-            additional_properties,
-            ..Default::default()
-        }
-    }
-}
-
-/// Whether additional properties are allowed, and if so, any required schema.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(untagged)]
-pub enum AdditionalProperties {
-    Boolean(bool),
-    Schema(Box<JsonSchema>),
-}
-
-impl From<bool> for AdditionalProperties {
-    fn from(value: bool) -> Self {
-        Self::Boolean(value)
-    }
-}
-
-impl From<JsonSchema> for AdditionalProperties {
-    fn from(value: JsonSchema) -> Self {
-        Self::Schema(Box::new(value))
-    }
+    serde_json::from_value(parameters).map_err(|_| "schema uses unsupported JSON Schema structures")
 }
 
 /// Parse the tool `input_schema` or return an error for invalid schema.
 pub fn parse_tool_input_schema(input_schema: &JsonValue) -> Result<JsonSchema, serde_json::Error> {
-    let mut input_schema = prepare_tool_input_schema(input_schema);
-    compact_large_tool_schema(&mut input_schema);
-    deserialize_tool_input_schema(input_schema)
+    let (mut value, _) = prepare_tool_input_schema(input_schema);
+    let schema = compact_large_tool_schema(&mut value, DEFAULT_COMPACT_TOOL_SCHEMA_BYTES)?;
+    validate_tool_input_schema(
+        input_schema,
+        schema,
+        Some(DEFAULT_COMPACT_TOOL_SCHEMA_BYTES),
+    )
+}
+
+/// Keep provider constraints for Code Mode alongside the normalized Responses schema.
+pub(crate) fn parse_external_tool_input_schema(
+    input_schema: &JsonValue,
+    max_bytes: Option<usize>,
+) -> Result<JsonSchema, serde_json::Error> {
+    let budget = max_bytes.unwrap_or(DEFAULT_COMPACT_TOOL_SCHEMA_BYTES);
+    let (mut value, mut hints) = prepare_tool_input_schema(input_schema);
+    let mut schema = compact_large_tool_schema(&mut value, budget)?;
+    // Compaction and definition pruning can discard a whole subtree, but never move one.
+    hints.retain(|hint| {
+        value
+            .pointer(hint.path.as_str())
+            .and_then(JsonValue::as_object)
+            .is_some_and(|node| !node.is_empty())
+    });
+    schema.code_mode_hints = hints.into_boxed_slice();
+    validate_tool_input_schema(input_schema, schema, Some(budget))
 }
 
 /// Parse a trusted tool `input_schema` without running large-schema compaction.
 pub fn parse_tool_input_schema_without_compaction(
     input_schema: &JsonValue,
 ) -> Result<JsonSchema, serde_json::Error> {
-    deserialize_tool_input_schema(prepare_tool_input_schema(input_schema))
+    let (schema, _) = prepare_tool_input_schema(input_schema);
+    validate_tool_input_schema(
+        input_schema,
+        serde_json::from_value(schema)?,
+        /*max_bytes*/ None,
+    )
 }
 
-fn prepare_tool_input_schema(input_schema: &JsonValue) -> JsonValue {
-    let mut input_schema = input_schema.clone();
-    sanitize_json_schema(&mut input_schema);
-    prune_unreachable_definitions(&mut input_schema);
-    input_schema
+fn prepare_tool_input_schema(input_schema: &JsonValue) -> (JsonValue, Vec<CodeModeSchemaHint>) {
+    let mut schema = input_schema.clone();
+    let hints = sanitize_json_schema(&mut schema);
+    prune_unreachable_definitions(&mut schema);
+    (schema, hints)
 }
 
-fn deserialize_tool_input_schema(input_schema: JsonValue) -> Result<JsonSchema, serde_json::Error> {
-    let schema: JsonSchema = serde_json::from_value(input_schema)?;
+fn validate_tool_input_schema(
+    original: &JsonValue,
+    schema: JsonSchema,
+    max_bytes: Option<usize>,
+) -> Result<JsonSchema, serde_json::Error> {
     if matches!(
         schema.schema_type,
         Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::Null))
     ) {
         return Err(singleton_null_schema_error());
     }
+    if original.as_object().is_some_and(has_encrypted_arguments) {
+        if !preserves_encryption(original, &serde_json::to_value(&schema)?) {
+            return Err(serde::de::Error::custom(
+                "tool schema discarded encryption markers",
+            ));
+        }
+        if let Some(max_bytes) = max_bytes
+            && codex_utils_string::serialized_json_bytes(&schema)? > max_bytes
+        {
+            return Err(serde::de::Error::custom(format!(
+                "encrypted tool parameters exceed the {max_bytes}-byte schema budget"
+            )));
+        }
+    }
     Ok(schema)
 }
 
-// Use compact normalized JSON bytes as a cheap local proxy for the 1k-token
-// schema budget.
-const MAX_COMPACT_TOOL_SCHEMA_BYTES: usize = 4_000;
-const MAX_COMPACT_TOOL_SCHEMA_DEPTH: usize = 2;
-
-/// Shrink unusually large tool schemas while preserving the top-level argument
-/// surface. Compaction is best-effort rather than a hard cap: it runs only
-/// after schema sanitization/pruning and applies increasingly lossy passes
-/// while the schema remains over budget.
-fn compact_large_tool_schema(value: &mut JsonValue) {
-    for pass in LARGE_SCHEMA_COMPACTION_PASSES {
-        if compact_schema_fits_budget(value) {
-            break;
-        }
-        pass(value);
-    }
-}
-
-type LargeSchemaCompactionPass = fn(&mut JsonValue);
-
-const LARGE_SCHEMA_COMPACTION_PASSES: &[LargeSchemaCompactionPass] = &[
-    strip_schema_descriptions,
-    drop_schema_definitions,
-    collapse_deep_schema_objects_from_root,
-];
-
-fn collapse_deep_schema_objects_from_root(value: &mut JsonValue) {
-    collapse_deep_schema_objects(value, /*depth*/ 0);
-}
-
-fn compact_schema_fits_budget(value: &JsonValue) -> bool {
-    compact_normalized_schema_len(value) <= MAX_COMPACT_TOOL_SCHEMA_BYTES
-}
-
-fn compact_normalized_schema_len(value: &JsonValue) -> usize {
-    serde_json::from_value::<JsonSchema>(value.clone())
-        .and_then(|schema| serde_json::to_vec(&schema))
-        .map(|json| json.len())
-        .unwrap_or(0)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DefinitionTraversal {
-    Include,
-    Skip,
-}
-
-fn for_each_schema_child(
-    map: &serde_json::Map<String, JsonValue>,
-    definition_traversal: DefinitionTraversal,
-    visitor: &mut impl FnMut(&JsonValue),
-) {
-    if let Some(properties) = map.get("properties")
-        && let Some(properties_map) = properties.as_object()
-    {
-        for value in properties_map.values() {
-            visitor(value);
-        }
-    }
-
-    for key in SCHEMA_CHILD_KEYS {
-        if let Some(value) = map.get(key) {
-            visitor(value);
-        }
-    }
-
-    if let Some(additional_properties) = map.get("additionalProperties")
-        && !matches!(additional_properties, JsonValue::Bool(_))
-    {
-        visitor(additional_properties);
-    }
-
-    if definition_traversal == DefinitionTraversal::Include {
-        for key in DEFINITION_TABLE_KEYS {
-            if let Some(definitions) = map.get(key)
-                && let Some(definitions_map) = definitions.as_object()
-            {
-                for value in definitions_map.values() {
-                    visitor(value);
-                }
-            }
-        }
-    }
-}
-
-fn strip_schema_descriptions(value: &mut JsonValue) {
-    match value {
-        JsonValue::Array(values) => {
-            for value in values {
-                strip_schema_descriptions(value);
-            }
-        }
-        JsonValue::Object(map) => {
-            map.remove("description");
-            for_each_schema_child_mut(map, DefinitionTraversal::Include, &mut |value| {
-                strip_schema_descriptions(value);
-            });
-        }
-        _ => {}
-    }
-}
-
-fn for_each_schema_child_mut(
-    map: &mut serde_json::Map<String, JsonValue>,
-    definition_traversal: DefinitionTraversal,
-    visitor: &mut impl FnMut(&mut JsonValue),
-) {
-    if let Some(properties) = map.get_mut("properties")
-        && let Some(properties_map) = properties.as_object_mut()
-    {
-        for value in properties_map.values_mut() {
-            visitor(value);
-        }
-    }
-
-    for key in SCHEMA_CHILD_KEYS {
-        if let Some(value) = map.get_mut(key) {
-            visitor(value);
-        }
-    }
-
-    if let Some(additional_properties) = map.get_mut("additionalProperties")
-        && !matches!(additional_properties, JsonValue::Bool(_))
-    {
-        visitor(additional_properties);
-    }
-
-    if definition_traversal == DefinitionTraversal::Include {
-        for key in DEFINITION_TABLE_KEYS {
-            if let Some(definitions) = map.get_mut(key)
-                && let Some(definitions_map) = definitions.as_object_mut()
-            {
-                for value in definitions_map.values_mut() {
-                    visitor(value);
-                }
-            }
-        }
-    }
-}
-
-/// Replace local definition refs with empty schemas before dropping root
-/// definition tables, so downstream behavior does not depend on how a schema
-/// parser handles refs to missing definitions.
-fn drop_schema_definitions(value: &mut JsonValue) {
-    rewrite_definition_refs_to_empty_schemas(value);
-
-    let JsonValue::Object(map) = value else {
-        return;
-    };
-
-    for key in DEFINITION_TABLE_KEYS {
-        map.remove(key);
-    }
-}
-
-fn rewrite_definition_refs_to_empty_schemas(value: &mut JsonValue) {
-    match value {
-        JsonValue::Array(values) => {
-            for value in values {
-                rewrite_definition_refs_to_empty_schemas(value);
-            }
-        }
-        JsonValue::Object(map) => {
-            if map
-                .get("$ref")
-                .and_then(JsonValue::as_str)
-                .and_then(parse_local_definition_ref)
-                .is_some()
-            {
-                *value = json!({});
-                return;
-            }
-
-            for_each_schema_child_mut(map, DefinitionTraversal::Skip, &mut |value| {
-                rewrite_definition_refs_to_empty_schemas(value);
-            });
-        }
-        _ => {}
-    }
-}
-
-fn collapse_deep_schema_objects(value: &mut JsonValue, depth: usize) {
-    match value {
-        JsonValue::Array(values) => {
-            for value in values {
-                collapse_deep_schema_objects(value, depth);
-            }
-        }
-        JsonValue::Object(map) => {
-            if depth >= MAX_COMPACT_TOOL_SCHEMA_DEPTH && is_complex_schema_object(map) {
-                *value = json!({});
-                return;
-            }
-
-            for_each_schema_child_mut(map, DefinitionTraversal::Skip, &mut |value| {
-                collapse_deep_schema_objects(value, depth + 1);
-            });
-        }
-        _ => {}
-    }
-}
-
-fn is_complex_schema_object(map: &serde_json::Map<String, JsonValue>) -> bool {
-    SCHEMA_CHILD_KEYS.iter().any(|key| map.contains_key(*key))
-        || map.contains_key("properties")
-        || map.contains_key("additionalProperties")
-        || map.contains_key("$ref")
+fn has_composition_keyword(map: &serde_json::Map<String, JsonValue>) -> bool {
+    COMPOSITION_SCHEMA_KEYS
+        .into_iter()
+        .any(|key| map.contains_key(key))
 }
 
 /// Sanitize a JSON Schema (as serde_json::Value) so it can fit our limited
 /// schema representation. This function:
 /// - Ensures every typed schema object has a `"type"` when required.
-/// - Preserves explicit `anyOf`.
+/// - Preserves explicit `anyOf`, `oneOf`, and `allOf`.
 /// - Preserves `$ref` and reachable local `$defs` / `definitions`.
 /// - Collapses `const` into single-value `enum`.
 /// - Fills required child fields for object/array schema types, including
 ///   nullable unions, with permissive defaults when absent.
 /// - Coerces object schemas with no recognized schema hints into `{}`.
-fn sanitize_json_schema(value: &mut JsonValue) {
+fn sanitize_json_schema(value: &mut JsonValue) -> Vec<CodeModeSchemaHint> {
+    // Build pointers on the way out, allocating paths only for nodes with hints.
+    let mut hints = Vec::new();
     match value {
         JsonValue::Bool(_) => {
             // JSON Schema boolean form: true/false. Coerce to an accept-all string.
             *value = json!({ "type": "string" });
         }
         JsonValue::Array(values) => {
-            for value in values {
-                sanitize_json_schema(value);
+            for (index, value) in values.iter_mut().enumerate() {
+                for mut hint in sanitize_json_schema(value) {
+                    hint.path.push_front(index);
+                    hints.push(hint);
+                }
             }
         }
         JsonValue::Object(map) => {
-            if let Some(properties) = map.get_mut("properties")
-                && let Some(properties_map) = properties.as_object_mut()
-            {
-                for value in properties_map.values_mut() {
-                    sanitize_json_schema(value);
+            for key in ["properties"].into_iter().chain(DEFINITION_TABLE_KEYS) {
+                let Some(table) = map.get_mut(key) else {
+                    continue;
+                };
+                let Some(table) = table.as_object_mut() else {
+                    if key != "properties" {
+                        map.remove(key);
+                    }
+                    continue;
+                };
+                for (name, value) in table {
+                    for mut hint in sanitize_json_schema(value) {
+                        hint.path.push_front(name.as_str());
+                        hint.path.push_front(key);
+                        hints.push(hint);
+                    }
                 }
             }
-            if let Some(items) = map.get_mut("items") {
-                sanitize_json_schema(items);
-            }
-            if let Some(additional_properties) = map.get_mut("additionalProperties")
-                && !matches!(additional_properties, JsonValue::Bool(_))
+            for key in SCHEMA_CHILD_KEYS
+                .into_iter()
+                .chain(["prefixItems", "additionalProperties"])
             {
-                sanitize_json_schema(additional_properties);
-            }
-            if let Some(value) = map.get_mut("prefixItems") {
-                sanitize_json_schema(value);
-            }
-            if let Some(value) = map.get_mut("anyOf") {
-                sanitize_json_schema(value);
-            }
-            for table in DEFINITION_TABLE_KEYS {
-                sanitize_schema_table(map, table);
+                if let Some(value) = map.get_mut(key)
+                    && !(key == "additionalProperties" && value.is_boolean())
+                {
+                    for mut hint in sanitize_json_schema(value) {
+                        hint.path.push_front(key);
+                        hints.push(hint);
+                    }
+                }
             }
 
             if let Some(const_value) = map.remove("const") {
@@ -456,11 +211,12 @@ fn sanitize_json_schema(value: &mut JsonValue) {
 
             let mut schema_types = normalized_schema_types(map);
 
-            if schema_types.is_empty() && (map.contains_key("$ref") || map.contains_key("anyOf")) {
-                return;
+            let inferred_type = schema_types.is_empty();
+            if inferred_type && (map.contains_key("$ref") || has_composition_keyword(map)) {
+                return hints;
             }
 
-            if schema_types.is_empty() {
+            if inferred_type {
                 if map.contains_key("properties")
                     || map.contains_key("required")
                     || map.contains_key("additionalProperties")
@@ -478,9 +234,20 @@ fn sanitize_json_schema(value: &mut JsonValue) {
                 {
                     schema_types.push(JsonSchemaPrimitiveType::Number);
                 } else {
-                    map.clear();
-                    return;
+                    map.retain(|key, value| key == "encrypted" && value.as_bool() == Some(true));
+                    return hints;
                 }
+            }
+
+            let minimum = map.get("minimum").and_then(JsonValue::as_number);
+            let maximum = map.get("maximum").and_then(JsonValue::as_number);
+            if inferred_type || minimum.is_some() || maximum.is_some() {
+                hints.push(CodeModeSchemaHint {
+                    inferred_type,
+                    minimum: minimum.cloned(),
+                    maximum: maximum.cloned(),
+                    ..Default::default()
+                });
             }
 
             write_schema_types(map, &schema_types);
@@ -488,29 +255,7 @@ fn sanitize_json_schema(value: &mut JsonValue) {
         }
         _ => {}
     }
-}
-
-/// Sanitize a schema definition table before deserializing into `JsonSchema`.
-///
-/// Definition tables must be objects. Codex keeps valid definition tables and
-/// recursively applies the same compatibility lowering used for inline schemas,
-/// but drops malformed tables so `strict: false` tool registration degrades
-/// gracefully instead of failing on an unreachable or invalid definition table.
-fn sanitize_schema_table(map: &mut serde_json::Map<String, JsonValue>, key: &str) {
-    let should_remove = match map.get_mut(key) {
-        Some(JsonValue::Object(definitions)) => {
-            for definition in definitions.values_mut() {
-                sanitize_json_schema(definition);
-            }
-            false
-        }
-        Some(_) => true,
-        None => false,
-    };
-
-    if should_remove {
-        map.remove(key);
-    }
+    hints
 }
 
 fn ensure_default_children_for_schema_types(

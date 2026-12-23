@@ -51,8 +51,31 @@ struct WatchState {
 }
 
 struct SubscriberState {
+    excluded_roots: Vec<PathBuf>,
+    excluded_event_roots: Vec<PathBuf>,
     watched_paths: HashMap<SubscriberWatchKey, SubscriberWatchState>,
     tx: WatchSender,
+}
+
+impl SubscriberState {
+    // Map exclusions once per registration change, even if the excluded directory is missing.
+    fn refresh_excluded_event_roots(&mut self) {
+        if self.excluded_roots.is_empty() {
+            return;
+        }
+        self.excluded_event_roots.clone_from(&self.excluded_roots);
+        for watch in self.watched_paths.keys() {
+            if watch.requested.path == watch.matched.path {
+                continue;
+            }
+            for root in &self.excluded_roots {
+                if let Ok(suffix) = root.strip_prefix(&watch.requested.path) {
+                    self.excluded_event_roots
+                        .push(watch.matched.path.join(suffix));
+                }
+            }
+        }
+    }
 }
 
 /// Immutable per-subscriber watch identity.
@@ -318,9 +341,10 @@ impl FileWatcherSubscriber {
                 }
             })
             .collect::<Vec<_>>();
-        self.file_watcher.register_paths(self.id, &watched_paths);
+        let registration_succeeded = self.file_watcher.register_paths(self.id, &watched_paths);
 
         WatchRegistration {
+            registration_succeeded,
             file_watcher: Arc::downgrade(&self.file_watcher),
             subscriber_id: self.id,
             watched_paths: watched_paths
@@ -344,14 +368,23 @@ impl Drop for FileWatcherSubscriber {
 
 /// RAII guard for a set of active path registrations.
 pub struct WatchRegistration {
+    registration_succeeded: bool,
     file_watcher: std::sync::Weak<FileWatcher>,
     subscriber_id: SubscriberId,
     watched_paths: Vec<SubscriberWatchKey>,
 }
 
+impl WatchRegistration {
+    /// Whether all required OS watches registered successfully at creation time.
+    pub fn registration_succeeded(&self) -> bool {
+        self.registration_succeeded
+    }
+}
+
 impl Default for WatchRegistration {
     fn default() -> Self {
         Self {
+            registration_succeeded: false,
             file_watcher: std::sync::Weak::new(),
             subscriber_id: 0,
             watched_paths: Vec::new(),
@@ -407,6 +440,14 @@ impl FileWatcher {
     /// Adds a new subscriber and returns both its registration handle and its
     /// dedicated event receiver.
     pub fn add_subscriber(self: &Arc<Self>) -> (FileWatcherSubscriber, Receiver) {
+        self.add_subscriber_excluding(Vec::new())
+    }
+
+    /// Drops changes under the given paths for this subscriber before batching and throttling.
+    pub fn add_subscriber_excluding(
+        self: &Arc<Self>,
+        excluded_roots: Vec<PathBuf>,
+    ) -> (FileWatcherSubscriber, Receiver) {
         let (tx, rx) = watch_channel();
         let mut state = self
             .state
@@ -417,6 +458,8 @@ impl FileWatcher {
         state.subscribers.insert(
             subscriber_id,
             SubscriberState {
+                excluded_roots,
+                excluded_event_roots: Vec::new(),
                 watched_paths: HashMap::new(),
                 tx,
             },
@@ -433,7 +476,7 @@ impl FileWatcher {
         &self,
         subscriber_id: SubscriberId,
         watched_paths: &[SubscriberWatchRegistration],
-    ) {
+    ) -> bool {
         let mut state = self
             .state
             .write()
@@ -443,7 +486,7 @@ impl FileWatcher {
         for registration in watched_paths {
             let actual = {
                 let Some(subscriber) = state.subscribers.get_mut(&subscriber_id) else {
-                    return;
+                    return false;
                 };
                 match subscriber.watched_paths.entry(registration.key.clone()) {
                     std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -473,6 +516,31 @@ impl FileWatcher {
                 self.reconfigure_watch(&actual.path, next_mode, &mut inner_guard);
             }
         }
+
+        let Some(subscriber) = state.subscribers.get_mut(&subscriber_id) else {
+            return false;
+        };
+        subscriber.refresh_excluded_event_roots();
+
+        // Registration remains best-effort. Check that every requested path has an OS watch.
+        let Some(inner) = &self.inner else {
+            return false;
+        };
+        let guard = inner_guard.get_or_insert_with(|| {
+            inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        watched_paths.iter().all(|registration| {
+            let Some(watch) = subscriber.watched_paths.get(&registration.key) else {
+                return false;
+            };
+            match guard.watched_paths.get(&watch.actual.path) {
+                Some(RecursiveMode::Recursive) => true,
+                Some(RecursiveMode::NonRecursive) => !watch.actual.recursive,
+                None => false,
+            }
+        })
     }
 
     fn unregister_paths(&self, subscriber_id: SubscriberId, watched_paths: &[SubscriberWatchKey]) {
@@ -512,6 +580,9 @@ impl FileWatcher {
             if previous_mode != next_mode {
                 self.reconfigure_watch(&actual.path, next_mode, &mut inner_guard);
             }
+        }
+        if let Some(subscriber) = state.subscribers.get_mut(&subscriber_id) {
+            subscriber.refresh_excluded_event_roots();
         }
     }
 
@@ -686,13 +757,24 @@ impl FileWatcher {
             for subscriber in state.subscribers.values_mut() {
                 let mut changed_paths = Vec::new();
                 for event_path in event_paths {
+                    if subscriber
+                        .excluded_event_roots
+                        .iter()
+                        .any(|root| event_path.starts_with(root))
+                    {
+                        continue;
+                    }
                     for (subscriber_watch, subscriber_watch_state) in &mut subscriber.watched_paths
                     {
                         if let Some(path) = changed_path_for_event(
                             subscriber_watch,
                             subscriber_watch_state,
                             event_path,
-                        ) {
+                        ) && !subscriber
+                            .excluded_roots
+                            .iter()
+                            .any(|root| path.starts_with(root))
+                        {
                             changed_paths.push(path);
                         }
 

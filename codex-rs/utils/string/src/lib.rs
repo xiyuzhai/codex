@@ -1,28 +1,22 @@
 mod json;
 mod truncate;
 
+pub use json::serialized_json_bytes;
 pub use json::to_ascii_json_string;
+pub use json::to_json_string_bounded;
+pub use truncate::TextTruncation;
 pub use truncate::approx_bytes_for_tokens;
 pub use truncate::approx_token_count;
 pub use truncate::approx_tokens_from_byte_count;
+pub use truncate::plan_token_truncation;
 pub use truncate::truncate_middle_chars;
+pub use truncate::truncate_middle_with_marker;
 pub use truncate::truncate_middle_with_token_budget;
 
 // Truncate a &str to a byte budget at a char boundary (prefix)
 #[inline]
 pub fn take_bytes_at_char_boundary(s: &str, maxb: usize) -> &str {
-    if s.len() <= maxb {
-        return s;
-    }
-    let mut last_ok = 0;
-    for (i, ch) in s.char_indices() {
-        let nb = i + ch.len_utf8();
-        if nb > maxb {
-            break;
-        }
-        last_ok = nb;
-    }
-    &s[..last_ok]
+    &s[..s.floor_char_boundary(maxb)]
 }
 
 /// Sanitize a tag value to comply with metric tag validation rules:

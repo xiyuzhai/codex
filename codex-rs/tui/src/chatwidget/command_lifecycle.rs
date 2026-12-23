@@ -4,55 +4,58 @@
 //! exec-cell grouping and unified exec wait state.
 
 use super::*;
+use crate::exec_cell::CommandOutput;
+use crate::exec_cell::plain_output_text;
 
 impl ChatWidget {
     pub(super) fn flush_unified_exec_wait_streak(&mut self) {
         let Some(wait) = self.unified_exec_wait_streak.take() else {
             return;
         };
-        self.transcript.needs_final_message_separator = true;
         let cell = history_cell::new_unified_exec_interaction(wait.command_display, String::new());
-        self.app_event_tx
-            .send(AppEvent::InsertHistoryCell(Box::new(cell)));
+        if let Err(cell) = self.absorb_activity_detail(Box::new(cell)) {
+            self.app_event_tx.send(AppEvent::InsertHistoryCell(cell));
+        }
         self.restore_reasoning_status_header();
     }
 
-    pub(super) fn on_command_execution_started(&mut self, item: ThreadItem) {
-        let ThreadItem::CommandExecution {
+    pub(super) fn on_command_execution_started(
+        &mut self,
+        item: ThreadItemPayload,
+        render_source: ThreadItemRenderSource,
+    ) {
+        let ThreadItemPayload::CommandExecution {
             id,
             command,
             process_id,
             source,
-            command_actions,
             ..
         } = &item
         else {
             return;
         };
-        let (_command, parsed_cmd) = command_execution_command_and_parsed(command, command_actions);
         self.flush_answer_stream_with_separator();
         if is_unified_exec_source(*source) {
-            if *source == ExecCommandSource::UnifiedExecStartup {
+            if *source == ExecCommandSource::UnifiedExecStartup && !render_source.is_replay() {
                 self.track_unified_exec_process_begin(id, process_id.as_deref(), command);
             }
             if !self.bottom_pane.is_task_running() {
                 return;
             }
-            // Unified exec may be parsed as Unknown; keep the working indicator visible regardless.
-            self.bottom_pane.ensure_status_indicator();
-            if !is_standard_tool_call(&parsed_cmd) {
-                return;
+            if *source == ExecCommandSource::UnifiedExecStartup {
+                self.transcript.pending_command_rows.insert(id.clone());
             }
+            self.bottom_pane.ensure_status_indicator();
         }
-        let item2 = item.clone();
         self.defer_or_handle(
-            |q| q.push_item_started(item),
-            |s| s.handle_command_execution_started_now(item2),
+            item,
+            InterruptManager::push_item_started,
+            Self::handle_command_execution_started_now,
         );
     }
 
     pub(super) fn on_exec_command_output_delta(&mut self, call_id: &str, delta: &str) {
-        self.track_unified_exec_output_chunk(call_id, delta.as_bytes());
+        self.track_unified_exec_output_chunk(call_id, delta);
         if !self.bottom_pane.is_task_running() {
             return;
         }
@@ -131,8 +134,8 @@ impl ChatWidget {
         }
     }
 
-    pub(super) fn on_command_execution_completed(&mut self, item: ThreadItem) {
-        let ThreadItem::CommandExecution {
+    pub(super) fn on_command_execution_completed(&mut self, item: ThreadItemPayload) {
+        let ThreadItemPayload::CommandExecution {
             id,
             process_id,
             source,
@@ -151,15 +154,24 @@ impl ChatWidget {
                 self.flush_unified_exec_wait_streak();
             }
             self.track_unified_exec_process_end(id, process_id.as_deref());
-            if !self.bottom_pane.is_task_running() {
+            if !self.bottom_pane.is_task_running()
+                && *source != ExecCommandSource::UnifiedExecStartup
+            {
                 return;
             }
         }
-        let item2 = item.clone();
-        self.defer_or_handle(
-            |q| q.push_item_completed(item),
-            |s| s.handle_command_execution_completed_now(item2),
-        );
+        // A passive pane already shows this command before the streaming answer.
+        // Update the existing row in place. A start still queued behind the answer
+        // has no running entry yet and needs its completion in the same FIFO.
+        if !self.app_event_tx.view_focused() && self.running_commands.contains_key(id) {
+            self.handle_command_execution_completed_now(item);
+        } else {
+            self.defer_or_handle(
+                item,
+                InterruptManager::push_item_completed,
+                Self::handle_command_execution_completed_now,
+            );
+        }
     }
 
     pub(super) fn track_unified_exec_process_begin(
@@ -179,13 +191,57 @@ impl ChatWidget {
             existing.call_id = call_id.to_string();
             existing.command_display = command_display;
             existing.recent_chunks.clear();
+            existing.pending = Default::default();
         } else {
             self.unified_exec_processes.push(UnifiedExecProcessSummary {
                 key,
                 call_id: call_id.to_string(),
                 command_display,
                 recent_chunks: Vec::new(),
+                pending: Default::default(),
             });
+        }
+        self.sync_unified_exec_footer();
+    }
+
+    pub(super) fn clear_background_terminals(&mut self) {
+        self.pending_terminal_restore = None;
+        self.unified_exec_processes.clear();
+        self.sync_unified_exec_footer();
+    }
+
+    pub(crate) fn begin_background_terminal_restore(&mut self) -> uuid::Uuid {
+        let request_id = uuid::Uuid::new_v4();
+        self.pending_terminal_restore = Some((request_id, HashSet::new()));
+        request_id
+    }
+
+    pub(crate) fn restore_background_terminals(
+        &mut self,
+        request_id: uuid::Uuid,
+        terminals: Vec<codex_app_server_protocol::ThreadBackgroundTerminal>,
+    ) {
+        let Some((_, exited)) = self
+            .pending_terminal_restore
+            .take_if(|(id, _)| *id == request_id)
+        else {
+            return;
+        };
+        for terminal in terminals {
+            if !exited.contains(&terminal.item_id)
+                && !self
+                    .unified_exec_processes
+                    .iter()
+                    .any(|process| process.key == terminal.process_id)
+            {
+                self.unified_exec_processes.push(UnifiedExecProcessSummary {
+                    key: terminal.process_id,
+                    call_id: terminal.item_id,
+                    command_display: terminal.command,
+                    recent_chunks: Vec::new(),
+                    pending: Default::default(),
+                });
+            }
         }
         self.sync_unified_exec_footer();
     }
@@ -195,6 +251,9 @@ impl ChatWidget {
         call_id: &str,
         process_id: Option<&str>,
     ) {
+        if let Some((_, exited)) = &mut self.pending_terminal_restore {
+            exited.insert(call_id.to_owned());
+        }
         let key = process_id.unwrap_or(call_id);
         let before = self.unified_exec_processes.len();
         self.unified_exec_processes
@@ -214,7 +273,7 @@ impl ChatWidget {
     }
 
     /// Record recent stdout/stderr lines for the unified exec footer.
-    pub(super) fn track_unified_exec_output_chunk(&mut self, call_id: &str, chunk: &[u8]) {
+    fn track_unified_exec_output_chunk(&mut self, call_id: &str, chunk: &str) {
         let Some(process) = self
             .unified_exec_processes
             .iter_mut()
@@ -223,27 +282,27 @@ impl ChatWidget {
             return;
         };
 
-        let text = String::from_utf8_lossy(chunk);
-        for line in text
-            .lines()
-            .map(str::trim_end)
+        let limit = UnifiedExecProcessSummary::MAX_RECENT_CHUNKS;
+        let insert_at = process.recent_chunks.len();
+        for line in process
+            .pending
+            .push_lines(chunk)
+            .rev()
+            .map(plain_output_text)
             .filter(|line| !line.is_empty())
+            .take(limit)
         {
-            process.recent_chunks.push(line.to_string());
+            process.recent_chunks.insert(insert_at, line);
         }
-
-        const MAX_RECENT_CHUNKS: usize = 3;
-        if process.recent_chunks.len() > MAX_RECENT_CHUNKS {
-            let drop_count = process.recent_chunks.len() - MAX_RECENT_CHUNKS;
-            process.recent_chunks.drain(0..drop_count);
-        }
+        let excess = process.recent_chunks.len().saturating_sub(limit);
+        process.recent_chunks.drain(..excess);
     }
 
-    pub(crate) fn handle_command_execution_started_now(&mut self, item: ThreadItem) {
-        self.record_visible_turn_activity();
-        let ThreadItem::CommandExecution {
+    pub(crate) fn handle_command_execution_started_now(&mut self, item: ThreadItemPayload) {
+        let ThreadItemPayload::CommandExecution {
             id,
             command,
+            process_id,
             source,
             command_actions,
             ..
@@ -253,6 +312,10 @@ impl ChatWidget {
         };
         let (command, parsed_cmd) =
             command_execution_command_and_parsed(&command, &command_actions);
+        let is_wait_interaction = matches!(source, ExecCommandSource::UnifiedExecInteraction);
+        if is_wait_interaction && !is_standard_tool_call(&parsed_cmd) {
+            return;
+        }
         // Ensure the status indicator is visible while the command runs.
         self.bottom_pane.ensure_status_indicator();
         let parsed_cmd = self.annotate_skill_reads_in_parsed_cmd(parsed_cmd);
@@ -262,9 +325,10 @@ impl ChatWidget {
                 command: command.clone(),
                 parsed_cmd: parsed_cmd.clone(),
                 source,
+                ends_with_turn: source != ExecCommandSource::UnifiedExecStartup
+                    || process_id.is_none(),
             },
         );
-        let is_wait_interaction = matches!(source, ExecCommandSource::UnifiedExecInteraction);
         let command_display = command.join(" ");
         let should_suppress_unified_wait = is_wait_interaction
             && self
@@ -285,7 +349,7 @@ impl ChatWidget {
             .active_cell
             .as_mut()
             .and_then(|c| c.as_any_mut().downcast_mut::<ExecCell>())
-            && let Some(new_exec) = cell.with_added_call(
+            && cell.add_call(
                 id.clone(),
                 command.clone(),
                 parsed_cmd.clone(),
@@ -293,7 +357,6 @@ impl ChatWidget {
                 /*interaction_input*/ None,
             )
         {
-            *cell = new_exec;
             self.bump_active_cell_revision();
         } else {
             self.flush_active_cell();
@@ -304,7 +367,7 @@ impl ChatWidget {
                 parsed_cmd,
                 source,
                 /*interaction_input*/ None,
-                self.config.animations,
+                self.local_settings.tui.animations && self.local_settings.tui.effects.progress,
             )));
             self.bump_active_cell_revision();
         }
@@ -320,7 +383,7 @@ impl ChatWidget {
     /// standalone history entry instead of replacing or flushing the unrelated active exploring
     /// cell. If this method treated every unknown end as "complete the active cell", the UI could
     /// merge unrelated commands and hide still-running exploring work.
-    pub(crate) fn handle_command_execution_completed_now(&mut self, item: ThreadItem) {
+    pub(crate) fn handle_command_execution_completed_now(&mut self, item: ThreadItemPayload) {
         enum ExecEndTarget {
             // Normal case: the active exec cell already tracks this call id.
             ActiveTracked,
@@ -331,11 +394,12 @@ impl ChatWidget {
             NewCell,
         }
 
-        let ThreadItem::CommandExecution {
+        let ThreadItemPayload::CommandExecution {
             id,
             command,
             process_id: _,
             source,
+            status,
             command_actions,
             aggregated_output,
             exit_code,
@@ -351,21 +415,37 @@ impl ChatWidget {
             .map(codex_app_server_protocol::CommandAction::into_core)
             .collect();
         let duration = Duration::from_millis(duration_ms.unwrap_or_default().max(0) as u64);
-        let exit_code = exit_code.unwrap_or_default();
-        let aggregated_output = aggregated_output.unwrap_or_default();
-
         let running = self.running_commands.remove(&id);
         if self.suppressed_exec_calls.remove(&id) {
             return;
         }
+        let was_running = self.transcript.pending_command_rows.remove(&id) || running.is_some();
         let (command, parsed, source) = match running {
             Some(rc) => (rc.command, rc.parsed_cmd, rc.source),
             None => (event_command, event_parsed, source),
         };
         let parsed = self.annotate_skill_reads_in_parsed_cmd(parsed);
-        let is_unified_exec_interaction =
-            matches!(source, ExecCommandSource::UnifiedExecInteraction);
         let is_user_shell = source == ExecCommandSource::UserShell;
+        // Completion-only replay has no begin event to join adjacent exploration. Extend only
+        // a finished, compatible group; an unrelated running group must retain orphan routing.
+        if let Some(cell) = self
+            .transcript
+            .active_cell
+            .as_mut()
+            .and_then(|cell| cell.as_any_mut().downcast_mut::<ExecCell>())
+            && !was_running
+            && !cell.is_active()
+            && !cell.should_flush()
+            && !cell.iter_calls().any(|call| call.call_id == id)
+        {
+            cell.add_call(
+                id.clone(),
+                command.clone(),
+                parsed.clone(),
+                source,
+                /*interaction_input*/ None,
+            );
+        }
         let end_target = match self.transcript.active_cell.as_ref() {
             Some(cell) => match cell.as_any().downcast_ref::<ExecCell>() {
                 Some(exec_cell) if exec_cell.iter_calls().any(|call| call.call_id == id) => {
@@ -374,26 +454,20 @@ impl ChatWidget {
                 Some(exec_cell) if exec_cell.is_active() => {
                     ExecEndTarget::OrphanHistoryWhileActiveExec
                 }
+                None if cell.as_any().is::<ActiveMcpCalls>()
+                    || cell
+                        .as_any()
+                        .downcast_ref::<history_cell::ComputerActivityCell>()
+                        .is_some_and(history_cell::ComputerActivityCell::is_active) =>
+                {
+                    ExecEndTarget::OrphanHistoryWhileActiveExec
+                }
                 Some(_) | None => ExecEndTarget::NewCell,
             },
             None => ExecEndTarget::NewCell,
         };
 
-        // Unified exec interaction rows intentionally hide command output text in the exec cell and
-        // instead render the interaction-specific content elsewhere in the UI.
-        let output = if is_unified_exec_interaction {
-            CommandOutput {
-                exit_code,
-                formatted_output: String::new(),
-                aggregated_output: String::new(),
-            }
-        } else {
-            CommandOutput {
-                exit_code,
-                formatted_output: aggregated_output.clone(),
-                aggregated_output,
-            }
-        };
+        let output = CommandOutput::from_execution(status, exit_code, source, aggregated_output);
 
         match end_target {
             ExecEndTarget::ActiveTracked => {
@@ -413,45 +487,50 @@ impl ChatWidget {
                     }
                 }
             }
-            ExecEndTarget::OrphanHistoryWhileActiveExec => {
-                let mut orphan = new_active_exec_command(
-                    id.clone(),
-                    command,
-                    parsed,
-                    source,
-                    /*interaction_input*/ None,
-                    self.config.animations,
-                );
-                let completed = orphan.complete_call(&id, output, duration);
-                debug_assert!(completed, "new orphan exec cell should contain {id}");
-                self.transcript.needs_final_message_separator = true;
-                self.app_event_tx
-                    .send(AppEvent::InsertHistoryCell(Box::new(orphan)));
-                self.request_redraw();
-            }
-            ExecEndTarget::NewCell => {
-                self.flush_active_cell();
+            ExecEndTarget::OrphanHistoryWhileActiveExec | ExecEndTarget::NewCell => {
                 let mut cell = new_active_exec_command(
                     id.clone(),
                     command,
                     parsed,
                     source,
                     /*interaction_input*/ None,
-                    self.config.animations,
+                    self.local_settings.tui.animations && self.local_settings.tui.effects.progress,
                 );
                 let completed = cell.complete_call(&id, output, duration);
                 debug_assert!(completed, "new exec cell should contain {id}");
-                if cell.should_flush() {
-                    self.add_to_history(cell);
-                } else {
-                    self.transcript.active_cell = Some(Box::new(cell));
+                if was_running {
+                    // Another item committed the running cell to history before this exit.
+                    self.app_event_tx
+                        .send(AppEvent::CompleteBackgroundCommand(Box::new(cell)));
+                } else if matches!(end_target, ExecEndTarget::OrphanHistoryWhileActiveExec) {
+                    self.app_event_tx
+                        .send(AppEvent::InsertHistoryCell(Box::new(cell)));
+                    self.request_redraw();
+                } else if let Some(active) = self
+                    .transcript
+                    .active_cell
+                    .as_mut()
+                    .and_then(|cell| cell.as_any_mut().downcast_mut::<ExecCell>())
+                    && !active.is_active()
+                    && active.is_exploring_cell()
+                    && cell.is_exploring_cell()
+                {
+                    // Replayed commands have completion events without matching starts.
+                    active.group.calls.extend(cell.group.calls);
                     self.bump_active_cell_revision();
                     self.request_redraw();
+                } else {
+                    self.flush_active_cell();
+                    if cell.should_flush() {
+                        self.add_to_history(cell);
+                    } else {
+                        self.transcript.active_cell = Some(Box::new(cell));
+                        self.bump_active_cell_revision();
+                        self.request_redraw();
+                    }
                 }
             }
         }
-        // Mark that actual work was done (command executed)
-        self.transcript.had_work_activity = true;
         if is_user_shell {
             self.maybe_send_next_queued_input();
         }

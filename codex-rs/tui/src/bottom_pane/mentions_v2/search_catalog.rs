@@ -1,8 +1,13 @@
-use codex_core_skills::model::SkillMetadata;
+use std::collections::HashSet;
+
+use codex_app_server_protocol::SkillMetadata;
 use codex_plugin::PluginCapabilitySummary;
 
 use crate::skills_helpers::skill_description;
 use crate::skills_helpers::skill_display_name;
+use crate::task_mentions::MAX_TASK_TITLE_CHARS;
+use crate::task_mentions::TaskMention;
+use crate::thread_label::ThreadLabelStyle;
 
 use super::candidate::Candidate;
 use super::candidate::MentionType;
@@ -11,15 +16,59 @@ use super::candidate::Selection;
 pub(crate) fn build_search_catalog(
     skills: Option<&[SkillMetadata]>,
     plugins: Option<&[PluginCapabilitySummary]>,
+    tasks: &[TaskMention],
 ) -> Vec<Candidate> {
+    let plugin_ids: HashSet<_> = plugins
+        .into_iter()
+        .flatten()
+        .map(|plugin| plugin.config_name.as_str())
+        .collect();
     let mut candidates = Vec::new();
     if let Some(skills) = skills {
-        candidates.extend(skills.iter().map(skill_candidate));
+        // Keep skills visible when older servers omit plugin ownership.
+        candidates.extend(
+            skills
+                .iter()
+                .filter(|skill| {
+                    !skill
+                        .plugin_id
+                        .as_deref()
+                        .is_some_and(|plugin_id| plugin_ids.contains(plugin_id))
+                })
+                .map(skill_candidate),
+        );
     }
 
     if let Some(plugins) = plugins {
         candidates.extend(plugins.iter().map(plugin_candidate));
     }
+
+    candidates.extend(tasks.iter().map(|task| {
+        let title = task.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title: String = title.chars().take(MAX_TASK_TITLE_CHARS).collect();
+        // A truncated title can end on a space the composer trims on submission.
+        // Cloud titles must also stay inert during skill detection and replay.
+        let (prefix, insert_text) = if task.label_style == ThreadLabelStyle::Cloud {
+            let title = crate::task_mentions::inert_title(title.trim_end());
+            (
+                crate::task_mentions::CLOUD_THREAD_PREFIX,
+                format!("@{title}"),
+            )
+        } else {
+            ("thread://", format!("@{title}"))
+        };
+        Candidate {
+            display_name: title,
+            description: (!task.cwd.is_empty()).then(|| task.cwd.clone()),
+            search_terms: Vec::new(),
+            mention_type: MentionType::Task,
+            label_style: task.label_style,
+            selection: Selection::Tool {
+                insert_text,
+                path: Some(format!("{prefix}{}", task.thread_id)),
+            },
+        }
+    }));
 
     candidates
 }
@@ -38,19 +87,17 @@ fn skill_candidate(skill: &SkillMetadata) -> Candidate {
         description,
         search_terms,
         mention_type: MentionType::Skill,
+        label_style: ThreadLabelStyle::Plain,
         selection: Selection::Tool {
             insert_text: format!("${skill_name}"),
-            path: Some(skill.path_to_skills_md.to_string_lossy().into_owned()),
+            path: Some(skill.path.as_str().to_owned()),
         },
     }
 }
 
 fn plugin_candidate(plugin: &PluginCapabilitySummary) -> Candidate {
-    let (plugin_name, marketplace_name) = plugin
-        .config_name
-        .split_once('@')
-        .unwrap_or((plugin.config_name.as_str(), ""));
-    let mention_name = plugin_mention_name(plugin_name, plugin.display_name.as_str());
+    let (plugin_name, marketplace_name) = plugin_name_and_marketplace(plugin);
+    let mention_name = plugin_mention_name(plugin_name, &plugin.display_name);
     let mut search_terms = vec![plugin_name.to_string(), plugin.config_name.clone()];
     if plugin.display_name != plugin_name {
         search_terms.push(plugin.display_name.clone());
@@ -64,6 +111,7 @@ fn plugin_candidate(plugin: &PluginCapabilitySummary) -> Candidate {
         description: plugin_description(plugin),
         search_terms,
         mention_type: MentionType::Plugin,
+        label_style: ThreadLabelStyle::Plain,
         selection: Selection::Tool {
             insert_text: format!("@{mention_name}"),
             path: Some(format!("plugin://{}", plugin.config_name)),
@@ -71,7 +119,19 @@ fn plugin_candidate(plugin: &PluginCapabilitySummary) -> Candidate {
     }
 }
 
-fn plugin_mention_name(plugin_name: &str, display_name: &str) -> String {
+pub(crate) fn plugin_name_and_marketplace(plugin: &PluginCapabilitySummary) -> (&str, &str) {
+    plugin.config_name.split_once('@').unwrap_or_else(|| {
+        (
+            plugin
+                .plugin_namespace
+                .as_deref()
+                .unwrap_or(&plugin.config_name),
+            "",
+        )
+    })
+}
+
+pub(crate) fn plugin_mention_name(plugin_name: &str, display_name: &str) -> String {
     let plugin_segments = split_plugin_name_segments(plugin_name);
     let display_segments = split_display_name_segments(display_name);
 
@@ -90,6 +150,21 @@ fn plugin_mention_name(plugin_name: &str, display_name: &str) -> String {
             }
         }
         return result;
+    }
+
+    // Generated app IDs have no useful words to title-case; use a bounded mention label instead.
+    if let Some(app_id) = plugin_name.strip_prefix("app-")
+        && app_id.len() == 32
+        && app_id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && (1..=64).contains(&display_name.len())
+        && display_name
+            .bytes()
+            .all(crate::mention_codec::is_mention_name_char)
+        && !crate::mention_codec::is_common_env_var(display_name)
+    {
+        return display_name.to_owned();
     }
 
     title_case_plugin_name(plugin_name)
@@ -193,6 +268,28 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     #[test]
+    fn cloud_task_mention_matches_the_original_title_and_inserts_safe_text() {
+        let tasks =
+            [ThreadLabelStyle::Plain, ThreadLabelStyle::Cloud].map(|label_style| TaskMention {
+                thread_id: format!("{label_style:?}"),
+                title: "Budget$50".into(),
+                label_style,
+                cwd: String::new(),
+            });
+        let candidates = build_search_catalog(/*skills*/ None, /*plugins*/ None, &tasks);
+        let mut popup = super::super::MentionV2Popup::new(candidates, "Budget");
+        popup.move_down();
+        popup.set_query("Budget$50");
+        assert_eq!(
+            popup.selected(),
+            Some(Selection::Tool {
+                insert_text: "@Budget＄50".into(),
+                path: Some("thread://cloud/Cloud".into())
+            })
+        );
+    }
+
+    #[test]
     fn plugin_mention_name_uses_display_segments_when_they_match_plugin_name() {
         assert_eq!(
             plugin_mention_name("mcp-search", "MCP Search"),
@@ -202,6 +299,34 @@ mod tests {
             plugin_mention_name("google_calendar", "Google Calendar"),
             "Google_Calendar"
         );
+        assert_eq!(
+            plugin_mention_name(
+                "app-6a6b12e06c5c8191ac5d5252fa5f92c8",
+                "app_6a6b12e06c5c8191ac5d5252fa5f92c8"
+            ),
+            "app-6a6b12e06c5c8191ac5d5252fa5f92c8"
+        );
+    }
+
+    #[test]
+    fn generated_app_mentions_use_bounded_display_names() {
+        let plugin_name = "app-6a6b12e06c5c8191ac5d5252fa5f92c8";
+        for display_name in ["Postman", "foo-bar_baz", &"a".repeat(64)] {
+            assert_eq!(plugin_mention_name(plugin_name, display_name), display_name);
+        }
+        for display_name in [
+            "",
+            "Foo Bar",
+            "Café",
+            "PATH",
+            "XDG_CONFIG_HOME",
+            &"a".repeat(65),
+        ] {
+            assert_eq!(
+                plugin_mention_name(plugin_name, display_name),
+                "App-6a6b12e06c5c8191ac5d5252fa5f92c8"
+            );
+        }
     }
 
     #[test]
@@ -211,5 +336,19 @@ mod tests {
             plugin_mention_name("browser-use", "Browser Use"),
             "Browser-Use"
         );
+        for (plugin_name, expected) in [
+            ("1vault", "1vault"),
+            ("app-short", "App-Short"),
+            (
+                "app-6a6b12e06c5c8191ac5d5252fa5f92cg",
+                "App-6a6b12e06c5c8191ac5d5252fa5f92cg",
+            ),
+            (
+                "app-6A6B12E06C5C8191AC5D5252FA5F92C8",
+                "App-6A6B12E06C5C8191AC5D5252FA5F92C8",
+            ),
+        ] {
+            assert_eq!(plugin_mention_name(plugin_name, "Vault"), expected);
+        }
     }
 }

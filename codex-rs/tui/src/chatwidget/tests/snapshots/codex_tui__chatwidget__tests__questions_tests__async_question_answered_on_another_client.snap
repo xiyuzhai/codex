@@ -1,0 +1,9 @@
+---
+source: tui/src/chatwidget/tests/questions_tests.rs
+expression: "render_bottom_popup(&chat, 80)"
+---
+  Same title?
+
+  My draft for the second question
+
+  enter send   ⌃] skip   ⇧→ main prompt

@@ -1,11 +1,11 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use codex_app_server_protocol::JSONRPCMessage;
-use codex_app_server_protocol::JSONRPCNotification;
-use codex_app_server_protocol::JSONRPCRequest;
-use codex_app_server_protocol::JSONRPCResponse;
-use codex_app_server_protocol::RequestId;
+use codex_exec_server_protocol::JSONRPCMessage;
+use codex_exec_server_protocol::JSONRPCNotification;
+use codex_exec_server_protocol::JSONRPCRequest;
+use codex_exec_server_protocol::JSONRPCResponse;
+use codex_exec_server_protocol::RequestId;
 use pretty_assertions::assert_eq;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncWriteExt;
@@ -15,13 +15,15 @@ use tokio::time::timeout;
 
 use super::DEFAULT_LISTEN_URL;
 use super::ExecServerListenTransport;
+use super::StdioMode;
 use super::parse_listen_url;
-use super::run_stdio_connection_with_io;
-use crate::ExecServerRuntimePaths;
+use super::run_stdio;
+use crate::ExecServerRuntimeOptions;
 use crate::protocol::INITIALIZE_METHOD;
 use crate::protocol::INITIALIZED_METHOD;
 use crate::protocol::InitializeParams;
 use crate::protocol::InitializeResponse;
+use crate::server::ConnectionProcessor;
 
 #[test]
 fn parse_listen_url_accepts_default_websocket_url() {
@@ -39,28 +41,35 @@ fn parse_listen_url_accepts_default_websocket_url() {
 #[test]
 fn parse_listen_url_accepts_stdio() {
     let transport = parse_listen_url("stdio").expect("stdio listen URL should parse");
-    assert_eq!(transport, ExecServerListenTransport::Stdio);
+    assert_eq!(
+        transport,
+        ExecServerListenTransport::Stdio(StdioMode::Plain)
+    );
 }
 
 #[test]
 fn parse_listen_url_accepts_stdio_url() {
     let transport = parse_listen_url("stdio://").expect("stdio listen URL should parse");
-    assert_eq!(transport, ExecServerListenTransport::Stdio);
+    assert_eq!(
+        transport,
+        ExecServerListenTransport::Stdio(StdioMode::Plain)
+    );
 }
 
 #[tokio::test]
 async fn stdio_listen_transport_serves_initialize() {
     let transport = parse_listen_url("stdio").expect("stdio listen URL should parse");
-    let ExecServerListenTransport::Stdio = transport else {
+    let ExecServerListenTransport::Stdio(mode) = transport else {
         panic!("expected stdio listen transport, got {transport:?}");
     };
 
     let (mut client_writer, server_reader) = duplex(1 << 20);
     let (server_writer, client_reader) = duplex(1 << 20);
-    let server_task = tokio::spawn(run_stdio_connection_with_io(
+    let server_task = tokio::spawn(run_stdio(
         server_reader,
         server_writer,
-        test_runtime_paths(),
+        mode,
+        ConnectionProcessor::new(test_runtime_paths()),
     ));
     let mut client_lines = BufReader::new(client_reader).lines();
 
@@ -141,7 +150,7 @@ fn parse_listen_url_rejects_unsupported_url() {
         parse_listen_url("http://127.0.0.1:1234").expect_err("unsupported scheme should fail");
     assert_eq!(
         err.to_string(),
-        "unsupported --listen URL `http://127.0.0.1:1234`; expected `ws://IP:PORT` or `stdio`"
+        "unsupported --listen URL `http://127.0.0.1:1234`; expected `ws://IP:PORT`, `stdio`, or `stdio-mux`"
     );
 }
 
@@ -157,8 +166,8 @@ async fn write_jsonrpc_line(writer: &mut tokio::io::DuplexStream, message: &JSON
         .expect("JSON-RPC newline should write");
 }
 
-fn test_runtime_paths() -> ExecServerRuntimePaths {
-    ExecServerRuntimePaths::new(
+fn test_runtime_paths() -> ExecServerRuntimeOptions {
+    ExecServerRuntimeOptions::new(
         std::env::current_exe().expect("current exe"),
         /*codex_linux_sandbox_exe*/ None,
     )

@@ -1,4 +1,4 @@
-# OpenAI Codex Python SDK (Beta)
+# OpenAI Codex Python SDK
 
 Build Python applications that start Codex threads, run turns, stream progress,
 and control workspace access.
@@ -27,6 +27,31 @@ with Codex() as codex:
 
 `thread.run(...)` returns a `TurnResult` containing the final response,
 collected items, and token usage.
+
+## Structured output
+
+Pass a Pydantic model class to `thread.run()` to request a JSON response and
+validate it locally. The original reply stays available as `final_response`.
+
+```python
+from pydantic import BaseModel
+
+from openai_codex import Codex, Sandbox
+
+
+class Review(BaseModel):
+    summary: str
+    issues: list[str]
+
+
+with Codex() as codex:
+    thread = codex.thread_start(sandbox=Sandbox.read_only)
+    result = thread.run("Review the current diff.", output_type=Review)
+    print(result.parsed.issues)
+```
+
+See [structured output](https://github.com/openai/codex/blob/main/sdk/python/docs/api-reference.md#structured-output)
+for supported models and error handling.
 
 ## Authentication
 
@@ -67,6 +92,7 @@ Use Python's standard `help(openai_codex)`, `help(Codex)`, or
 
 - [Getting started](https://github.com/openai/codex/blob/main/sdk/python/docs/getting-started.md)
 - [API reference](https://github.com/openai/codex/blob/main/sdk/python/docs/api-reference.md)
+- [Untrusted external messages](https://github.com/openai/codex/blob/main/sdk/python/docs/api-reference.md#externalmessage)
 - [FAQ](https://github.com/openai/codex/blob/main/sdk/python/docs/faq.md)
 - [Examples](https://github.com/openai/codex/blob/main/sdk/python/examples/README.md)
 

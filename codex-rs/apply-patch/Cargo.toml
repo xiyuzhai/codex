@@ -19,7 +19,9 @@ workspace = true
 [dependencies]
 anyhow = { workspace = true }
 codex-exec-server = { workspace = true }
+codex-shell-command = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
+codex-utils-path-uri = { workspace = true }
 similar = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }

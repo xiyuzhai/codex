@@ -1,4 +1,10 @@
 use super::*;
+use codex_core::exec_env::inject_apply_patch_env;
+use codex_core::windows_sandbox::local_binding_policy_for_sandbox;
+use codex_protocol::shell_environment::is_non_inheritable_env_var;
+use codex_sandboxing::managed_proxy_routing_for_windows_sandbox;
+use codex_utils_absolute_path::AbsolutePathBufGuard;
+use codex_utils_path_uri::PathUri;
 
 #[derive(Clone)]
 pub(crate) struct CommandExecRequestProcessor {
@@ -163,6 +169,8 @@ impl CommandExecRequestProcessor {
                 }
             }
         }
+        env.retain(|name, _| !is_non_inheritable_env_var(name));
+        inject_apply_patch_env(&mut env);
         let timeout_ms = match timeout_ms {
             Some(timeout_ms) => match u64::try_from(timeout_ms) {
                 Ok(timeout_ms) => Some(timeout_ms),
@@ -193,7 +201,7 @@ impl CommandExecRequestProcessor {
         } else {
             ExecCapturePolicy::ShellTool
         };
-        let sandbox_cwd = if permission_profile.is_some() {
+        let mut sandbox_cwd = if permission_profile.is_some() {
             cwd.clone()
         } else {
             self.config.cwd.clone()
@@ -233,31 +241,85 @@ impl CommandExecRequestProcessor {
                 config.managed_network_requirements_enabled(),
                 config.effective_workspace_roots(),
             )
-        } else if let Some(policy) = sandbox_policy.map(|policy| policy.to_core()) {
-            self.config
-                .permissions
-                .can_set_legacy_sandbox_policy(&policy, &sandbox_cwd)
+        } else if let Some(policy) = sandbox_policy {
+            let requirements = self
+                .config_manager
+                .load_managed_requirements()
+                .await
+                .map_err(|err| config_load_error(&err))?;
+            let managed = ConfigManager::legacy_profile_id(&requirements, &policy)?.is_some();
+            let policy = policy
+                .try_to_core()
                 .map_err(|err| invalid_request(format!("invalid sandbox policy: {err}")))?;
-            let file_system_sandbox_policy =
-                codex_protocol::permissions::FileSystemSandboxPolicy::from_legacy_sandbox_policy_for_cwd(&policy, &sandbox_cwd);
-            let network_sandbox_policy =
-                codex_protocol::permissions::NetworkSandboxPolicy::from(&policy);
-            let permission_profile =
-                codex_protocol::models::PermissionProfile::from_runtime_permissions_with_enforcement(
-                    codex_protocol::models::SandboxEnforcement::from_legacy_sandbox_policy(&policy),
-                    &file_system_sandbox_policy,
-                    network_sandbox_policy,
-                );
-            self.config
-                .permissions
-                .can_set_permission_profile(&permission_profile)
+            if let codex_protocol::protocol::SandboxPolicy::WorkspaceWrite {
+                writable_roots, ..
+            } = &policy
+            {
+                if managed
+                    && writable_roots
+                        .iter()
+                        .any(|root| !self.config.workspace_roots.contains(root))
+                {
+                    return Err(invalid_request(
+                        "sandboxPolicy.writableRoots exceeds the selected workspace roots",
+                    ));
+                }
+                // WorkspaceWrite implicitly grants its policy cwd. When the launcher
+                // started in home, use the selected project without granting an
+                // arbitrary command cwd or dropping an explicit home grant.
+                if cwd != self.config.cwd
+                    && let Some(home) = AbsolutePathBufGuard::home_directory()
+                    && let Ok(home) = AbsolutePathBuf::try_from(home)
+                    && let launch_dir = self
+                        .config
+                        .cwd
+                        .canonicalize()
+                        .unwrap_or_else(|_| self.config.cwd.clone())
+                    && home.canonicalize().unwrap_or(home) == launch_dir
+                {
+                    let command_dir = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
+                    let roots = if writable_roots.is_empty() {
+                        &self.config.workspace_roots
+                    } else {
+                        writable_roots
+                    };
+                    let roots = roots
+                        .iter()
+                        .map(|root| (root, root.canonicalize().unwrap_or_else(|_| root.clone())))
+                        .collect::<Vec<_>>();
+                    if (writable_roots.is_empty()
+                        || roots.iter().all(|(_, root)| root != &launch_dir))
+                        && let Some((project, _)) = roots
+                            .into_iter()
+                            .filter(|(root, resolved)| {
+                                !launch_dir.starts_with(resolved)
+                                    && (cwd.starts_with(root) || command_dir.starts_with(resolved))
+                            })
+                            .max_by_key(|(_, root)| root.components().count())
+                    {
+                        sandbox_cwd = project.clone();
+                    }
+                }
+            }
+            let mut permissions = self.config.permissions.clone();
+            permissions
+                .set_legacy_sandbox_policy(policy, &sandbox_cwd)
                 .map_err(|err| invalid_request(format!("invalid sandbox policy: {err}")))?;
+            let workspace_roots = if sandbox_cwd == self.config.cwd {
+                self.config.effective_workspace_roots()
+            } else {
+                permissions
+                    .workspace_roots()
+                    .iter()
+                    .map(PathUri::from_abs_path)
+                    .collect()
+            };
             (
-                permission_profile,
+                permissions.effective_permission_profile(),
                 self.config.permissions.network.clone(),
                 self.config.permissions.permission_profile().clone(),
                 self.config.managed_network_requirements_enabled(),
-                self.config.effective_workspace_roots(),
+                workspace_roots,
             )
         } else {
             (
@@ -271,7 +333,15 @@ impl CommandExecRequestProcessor {
         let started_network_proxy = match network_proxy_spec.as_ref() {
             Some(spec) => match spec
                 .start_proxy(
+                    codex_core::NetworkProxyHosting::Local,
                     &network_proxy_permission_profile,
+                    managed_proxy_routing_for_windows_sandbox(
+                        self.config.effective_local_windows_sandbox_type(),
+                    ),
+                    local_binding_policy_for_sandbox(
+                        self.config.effective_local_windows_sandbox_type(),
+                        Some(std::env::consts::OS),
+                    ),
                     /*policy_decider*/ None,
                     /*blocked_request_observer*/ None,
                     managed_network_requirements_enabled,
@@ -297,12 +367,9 @@ impl CommandExecRequestProcessor {
             network: started_network_proxy
                 .as_ref()
                 .map(codex_core::config::StartedNetworkProxy::proxy),
+            network_environment_id: None,
             sandbox_permissions: SandboxPermissions::UseDefault,
             windows_sandbox_level,
-            windows_sandbox_private_desktop: self
-                .config
-                .permissions
-                .windows_sandbox_private_desktop,
             justification: None,
             arg0: None,
         };
@@ -324,8 +391,11 @@ impl CommandExecRequestProcessor {
             &sandbox_cwd,
             windows_sandbox_workspace_roots.as_slice(),
             &codex_linux_sandbox_exe,
+            &self.arg0_paths.codex_self_exe,
+            self.config.effective_local_windows_sandbox_type(),
             use_legacy_landlock,
         )
+        .await
         .map_err(|err| internal_error(format!("exec failed: {err}")))?;
         self.command_exec_manager
             .start(StartCommandExecParams {

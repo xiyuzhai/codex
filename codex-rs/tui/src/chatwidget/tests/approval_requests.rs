@@ -10,9 +10,11 @@ async fn exec_approval_emits_proposed_command_and_decision_history() {
 
     // Trigger an exec approval request with a short, single-line command.
     let ev = ExecApprovalRequestEvent {
+        kind: Default::default(),
         call_id: "call-short".into(),
         approval_id: Some("call-short".into()),
         turn_id: "turn-short".into(),
+        environment_id: Some("remote".to_string()),
         command: vec!["bash".into(), "-lc".into(), "echo hello world".into()],
         cwd: AbsolutePathBuf::current_dir().expect("current dir"),
         reason: Some(
@@ -47,23 +49,26 @@ async fn exec_approval_emits_proposed_command_and_decision_history() {
     );
 }
 
-#[test]
-fn app_server_exec_approval_request_splits_shell_wrapped_command() {
+#[tokio::test]
+async fn app_server_exec_approval_request_splits_shell_wrapped_command() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     let script = r#"python3 -c 'print("Hello, world!")'"#;
     let request = exec_approval_request_from_params(
         AppServerCommandExecutionRequestApprovalParams {
+            kind: Default::default(),
             thread_id: "thread-1".to_string(),
             turn_id: "turn-1".to_string(),
             item_id: "item-1".to_string(),
             started_at_ms: 0,
             approval_id: Some("approval-1".to_string()),
+            environment_id: None,
             reason: None,
             network_approval_context: None,
             command: Some(
                 shlex::try_join(["/bin/zsh", "-lc", script])
                     .expect("round-trippable shell wrapper"),
             ),
-            cwd: Some(test_path_buf("/tmp").abs()),
+            cwd: Some(test_path_buf("/tmp").abs().into()),
             command_actions: None,
             additional_permissions: None,
             proposed_execpolicy_amendment: None,
@@ -81,6 +86,52 @@ fn app_server_exec_approval_request_splits_shell_wrapped_command() {
             script.to_string(),
         ]
     );
+
+    handle_exec_approval_request(&mut chat, "approval-1", request);
+    assert_snapshot!(
+        chat.pending_notification.as_ref().expect("approval notification").display(),
+        @r#"Approval requested: python3 -c 'print("Hello, world!")'"#
+    );
+}
+
+#[tokio::test]
+async fn app_server_write_stdin_approval_renders_terminal_input() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let event = exec_approval_request_from_params(
+        AppServerCommandExecutionRequestApprovalParams {
+            kind: codex_app_server_protocol::CommandExecutionApprovalKind::WriteStdin,
+            thread_id: "thread-1".to_string(),
+            turn_id: "turn-1".to_string(),
+            item_id: "item-1".to_string(),
+            started_at_ms: 0,
+            approval_id: Some("approval-1".to_string()),
+            environment_id: None,
+            reason: None,
+            network_approval_context: None,
+            command: Some(
+                shlex::try_join(["write_stdin", "--session-id", "42", "confirm\n"])
+                    .expect("round-trippable write_stdin input"),
+            ),
+            cwd: Some(test_path_buf("/tmp").abs().into()),
+            command_actions: None,
+            additional_permissions: None,
+            proposed_execpolicy_amendment: None,
+            proposed_network_policy_amendments: None,
+            available_decisions: None,
+        },
+        &test_path_buf("/tmp").abs(),
+    );
+
+    handle_exec_approval_request(&mut chat, "approval-1", event);
+    assert_snapshot!(
+        chat.pending_notification.as_ref().expect("approval notification").display(),
+        @"Approval requested: send terminal input"
+    );
+
+    let area = Rect::new(0, 0, 80, chat.desired_height(/*width*/ 80));
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    chat.render(area, &mut buf);
+    assert_snapshot!("write_stdin_approval_modal", format!("{buf:?}"));
 }
 
 #[test]
@@ -89,28 +140,32 @@ fn app_server_exec_approval_request_preserves_permissions_context() {
         .expect("absolute read path");
     let write_path = AbsolutePathBuf::try_from(PathBuf::from(test_path_display("/tmp/write")))
         .expect("absolute write path");
+    let read_api_path = LegacyAppPathString::from_abs_path(&read_path);
+    let write_api_path = LegacyAppPathString::from_abs_path(&write_path);
     let request = exec_approval_request_from_params(
         AppServerCommandExecutionRequestApprovalParams {
+            kind: Default::default(),
             thread_id: "thread-1".to_string(),
             turn_id: "turn-1".to_string(),
             item_id: "item-1".to_string(),
             started_at_ms: 0,
             approval_id: Some("approval-1".to_string()),
+            environment_id: None,
             reason: None,
             network_approval_context: Some(codex_app_server_protocol::NetworkApprovalContext {
                 host: "example.com".to_string(),
                 protocol: codex_app_server_protocol::NetworkApprovalProtocol::Socks5Tcp,
             }),
             command: Some("ls".to_string()),
-            cwd: Some(test_path_buf("/tmp").abs()),
+            cwd: Some(test_path_buf("/tmp").abs().into()),
             command_actions: None,
             additional_permissions: Some(AppServerAdditionalPermissionProfile {
                 network: Some(AppServerAdditionalNetworkPermissions {
                     enabled: Some(true),
                 }),
                 file_system: Some(AppServerAdditionalFileSystemPermissions {
-                    read: Some(vec![read_path.clone()]),
-                    write: Some(vec![write_path.clone()]),
+                    read: Some(vec![read_api_path.clone()]),
+                    write: Some(vec![write_api_path.clone()]),
                     glob_scan_max_depth: None,
                     entries: None,
                 }),
@@ -136,8 +191,8 @@ fn app_server_exec_approval_request_preserves_permissions_context() {
                 enabled: Some(true),
             }),
             file_system: Some(AppServerAdditionalFileSystemPermissions {
-                read: Some(vec![read_path]),
-                write: Some(vec![write_path]),
+                read: Some(vec![read_api_path]),
+                write: Some(vec![write_api_path]),
                 glob_scan_max_depth: None,
                 entries: None,
             }),
@@ -150,11 +205,13 @@ async fn network_exec_approval_history_describes_session_host_allowance() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     let request = exec_approval_request_from_params(
         AppServerCommandExecutionRequestApprovalParams {
+            kind: Default::default(),
             thread_id: "thread-1".to_string(),
             turn_id: "turn-1".to_string(),
             item_id: "item-1".to_string(),
             started_at_ms: 0,
             approval_id: Some("approval-1".to_string()),
+            environment_id: None,
             reason: None,
             network_approval_context: Some(codex_app_server_protocol::NetworkApprovalContext {
                 host: "example.com".to_string(),
@@ -175,6 +232,10 @@ async fn network_exec_approval_history_describes_session_host_allowance() {
     );
 
     handle_exec_approval_request(&mut chat, "sub-network", request);
+    assert_snapshot!(
+        chat.pending_notification.as_ref().expect("approval notification").display(),
+        @"Approval requested: network access to example.com"
+    );
     chat.handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
 
     let decision = drain_insert_history(&mut rx)
@@ -191,11 +252,13 @@ async fn network_exec_approval_history_describes_one_time_host_allowance() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     let request = exec_approval_request_from_params(
         AppServerCommandExecutionRequestApprovalParams {
+            kind: Default::default(),
             thread_id: "thread-1".to_string(),
             turn_id: "turn-1".to_string(),
             item_id: "item-1".to_string(),
             started_at_ms: 0,
             approval_id: Some("approval-1".to_string()),
+            environment_id: None,
             reason: None,
             network_approval_context: Some(codex_app_server_protocol::NetworkApprovalContext {
                 host: "example.com".to_string(),
@@ -232,11 +295,13 @@ async fn network_exec_approval_history_describes_canceled_host_request() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     let request = exec_approval_request_from_params(
         AppServerCommandExecutionRequestApprovalParams {
+            kind: Default::default(),
             thread_id: "thread-1".to_string(),
             turn_id: "turn-1".to_string(),
             item_id: "item-1".to_string(),
             started_at_ms: 0,
             approval_id: Some("approval-1".to_string()),
+            environment_id: None,
             reason: None,
             network_approval_context: Some(codex_app_server_protocol::NetworkApprovalContext {
                 host: "example.com".to_string(),
@@ -274,30 +339,40 @@ fn app_server_request_permissions_preserves_file_system_permissions() {
         .expect("absolute read path");
     let write_path = AbsolutePathBuf::try_from(PathBuf::from(test_path_display("/tmp/write")))
         .expect("absolute write path");
+    let read_api_path = LegacyAppPathString::from_abs_path(&read_path);
+    let write_api_path = LegacyAppPathString::from_abs_path(&write_path);
     let cwd =
         AbsolutePathBuf::try_from(PathBuf::from(test_path_display("/tmp"))).expect("absolute cwd");
 
-    let request = request_permissions_from_params(AppServerPermissionsRequestApprovalParams {
-        thread_id: "thread-1".to_string(),
+    let thread_id = codex_protocol::ThreadId::new();
+    let params = AppServerPermissionsRequestApprovalParams {
+        thread_id: thread_id.to_string(),
         turn_id: "turn-1".to_string(),
         item_id: "item-1".to_string(),
         environment_id: Some("remote".to_string()),
         started_at_ms: 0,
-        cwd: cwd.clone(),
+        cwd: cwd.into(),
         reason: Some("Select a workspace root".to_string()),
         permissions: codex_app_server_protocol::RequestPermissionProfile {
             network: Some(AppServerAdditionalNetworkPermissions {
                 enabled: Some(true),
             }),
             file_system: Some(AppServerAdditionalFileSystemPermissions {
-                read: Some(vec![read_path.clone()]),
-                write: Some(vec![write_path.clone()]),
+                read: Some(vec![read_api_path]),
+                write: Some(vec![write_api_path]),
                 glob_scan_max_depth: None,
                 entries: None,
             }),
         },
-    });
+    };
+    let request = crate::bottom_pane::PermissionsApprovalRequest::from_params(
+        /*thread_label*/ None,
+        codex_app_server_protocol::RequestId::Integer(7),
+        params,
+    )
+    .expect("API paths should convert to native paths");
 
+    assert_eq!(request.thread_id, thread_id);
     assert_eq!(
         request.permissions,
         RequestPermissionProfile {
@@ -310,7 +385,10 @@ fn app_server_request_permissions_preserves_file_system_permissions() {
             )),
         }
     );
-    assert_eq!(request.cwd, Some(cwd));
+    assert_eq!(
+        request.request_id,
+        codex_app_server_protocol::RequestId::Integer(7)
+    );
     assert_eq!(request.environment_id.as_deref(), Some("remote"));
 }
 
@@ -322,9 +400,11 @@ async fn exec_approval_uses_approval_id_when_present() {
         &mut chat,
         "sub-short",
         ExecApprovalRequestEvent {
+            kind: Default::default(),
             call_id: "call-parent".into(),
             approval_id: Some("approval-subcommand".into()),
             turn_id: "turn-short".into(),
+            environment_id: None,
             command: vec!["bash".into(), "-lc".into(), "echo hello world".into()],
             cwd: AbsolutePathBuf::current_dir().expect("current dir"),
             reason: Some(
@@ -360,13 +440,71 @@ async fn exec_approval_uses_approval_id_when_present() {
 }
 
 #[tokio::test]
+async fn canceling_command_approval_only_shows_an_exit_for_an_attempt_that_ran() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.on_task_started();
+    let mut history = String::new();
+    for (id, approval_id) in [("initial", None), ("retry", Some("sandbox-retry:1"))] {
+        let script = "printf demo";
+        let mut item = begin_exec(&mut chat, id, script);
+        let request = ExecApprovalRequestEvent {
+            kind: Default::default(),
+            call_id: id.into(),
+            approval_id: approval_id.map(str::to_owned),
+            turn_id: "turn-1".into(),
+            environment_id: None,
+            command: vec!["bash".into(), "-lc".into(), script.into()],
+            cwd: chat.config.cwd.clone(),
+            reason: None,
+            network_approval_context: None,
+            proposed_execpolicy_amendment: None,
+            proposed_network_policy_amendments: None,
+            additional_permissions: None,
+            available_decisions: None,
+        };
+        handle_exec_approval_request(&mut chat, id, request);
+        chat.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        if approval_id.is_some() {
+            end_exec(
+                &mut chat,
+                item,
+                "",
+                "Command denied by sandbox",
+                /*exit_code*/ 7,
+            );
+        } else {
+            if let AppServerThreadItemPayload::CommandExecution { status, .. } = &mut item {
+                *status = AppServerCommandExecutionStatus::Declined;
+            }
+            handle_exec_end(&mut chat, item);
+        }
+        while let Ok(event) = rx.try_recv() {
+            if let AppEvent::InsertHistoryCell(cell) = event {
+                let lines = crate::terminal_hyperlinks::visible_lines(
+                    cell.compact_hyperlink_lines(/*width*/ 80),
+                );
+                history.push_str(&lines_to_single_string(&lines));
+            }
+        }
+    }
+    insta::assert_snapshot!(history, @r"
+• Declined printf demo
+✗ You canceled the request to run printf demo
+• Exited (status 7) printf demo
+  └ Command denied by sandbox
+");
+}
+
+#[tokio::test]
 async fn exec_approval_decision_truncates_multiline_and_long_commands() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 
     let ev_multi = ExecApprovalRequestEvent {
+        kind: Default::default(),
         call_id: "call-multi".into(),
         approval_id: Some("call-multi".into()),
         turn_id: "turn-multi".into(),
+        environment_id: None,
         command: vec!["bash".into(), "-lc".into(), "echo line1\necho line2".into()],
         cwd: AbsolutePathBuf::current_dir().expect("current dir"),
         reason: Some(
@@ -415,9 +553,11 @@ async fn exec_approval_decision_truncates_multiline_and_long_commands() {
 
     let long = format!("echo {}", "a".repeat(200));
     let ev_long = ExecApprovalRequestEvent {
+        kind: Default::default(),
         call_id: "call-long".into(),
         approval_id: Some("call-long".into()),
         turn_id: "turn-long".into(),
+        environment_id: None,
         command: vec!["bash".into(), "-lc".into(), long],
         cwd: AbsolutePathBuf::current_dir().expect("current dir"),
         reason: None,

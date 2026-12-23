@@ -1,20 +1,64 @@
+use crate::launch_flags::ExecLaunchFlags;
+use crate::launch_flags::PromptOptions;
 use clap::Args;
 use clap::FromArgMatches;
 use clap::Parser;
 use clap::ValueEnum;
+use codex_protocol::protocol::ThreadSource;
 use codex_utils_cli::CliConfigOverrides;
+use codex_utils_cli::CloudOptions;
 use codex_utils_cli::SharedCliOptions;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(
     version,
+    mut_arg("cloud", |arg| arg.global(true)),
+    mut_arg("cloud_env", |arg| arg.global(true)),
     override_usage = "codex exec [OPTIONS] [PROMPT]\n       codex exec [OPTIONS] <COMMAND> [ARGS]"
 )]
 pub struct Cli {
+    #[command(flatten)]
+    pub(crate) prompt_options: Box<PromptOptions>,
+
+    #[command(flatten)]
+    pub(crate) memory: crate::conversation_options::MemoryOptions,
+
+    #[command(flatten)]
+    pub(crate) new_conversation: crate::conversation_options::NewConversationOptions,
+
+    #[command(flatten)]
+    pub(crate) launch_flags: ExecLaunchFlags,
+
     /// Action to perform. If omitted, runs a new non-interactive session.
     #[command(subcommand)]
     pub command: Option<Command>,
+
+    #[command(flatten)]
+    pub cloud: CloudOptions,
+
+    #[command(flatten)]
+    pub conversation: crate::ConversationOptions,
+
+    /// Connect to an existing app server.
+    /// New turns inherit the thread's model and effort. Use --model and --effort to update
+    /// those defaults. A prompt joining an active goal turn uses that turn's settings.
+    #[arg(
+        id = "exec_remote",
+        long = "remote",
+        value_name = "ADDR",
+        global = true
+    )]
+    pub remote: Option<String>,
+
+    /// Environment variable containing the remote WebSocket bearer token.
+    #[arg(
+        id = "exec_remote_auth_token_env",
+        long = "remote-auth-token-env",
+        value_name = "ENV_VAR",
+        global = true
+    )]
+    pub remote_auth_token_env: Option<String>,
 
     /// Error out when config.toml contains fields that are not recognized by this version of Codex.
     #[arg(long = "strict-config", global = true, default_value_t = false)]
@@ -23,9 +67,23 @@ pub struct Cli {
     #[clap(flatten)]
     pub shared: ExecSharedCliOptions,
 
+    /// Source classification for newly created or forked threads.
+    #[arg(long = "thread-source", value_name = "SOURCE", global = true)]
+    pub thread_source: Option<ThreadSource>,
+
+    /// Request an experimental Cyber access program for this turn (OpenAI provider only).
+    /// Omit to use server defaults. Not supported with review; fork requires a prompt.
+    #[arg(long, value_enum, value_name = "PROGRAM", global = true)]
+    pub cyber_access_program: Option<CyberAccessProgramCliArg>,
+
     /// Allow running Codex outside a Git repository.
     #[arg(long = "skip-git-repo-check", global = true, default_value_t = false)]
     pub skip_git_repo_check: bool,
+
+    /// Save trust for this project and future chats, including MCP commands outside the sandbox.
+    /// Persists even with --ephemeral. Does not override an explicitly untrusted project.
+    #[arg(long, global = true)]
+    pub trust: bool,
 
     /// Run without persisting session files to disk.
     #[arg(long = "ephemeral", global = true, default_value_t = false)]
@@ -39,22 +97,17 @@ pub struct Cli {
     #[arg(long = "ignore-rules", global = true, default_value_t = false)]
     pub ignore_rules: bool,
 
-    /// Legacy compatibility trap for the removed `--full-auto` flag.
-    #[arg(
-        long = "full-auto",
-        hide = true,
-        global = true,
-        default_value_t = false,
-        conflicts_with = "dangerously_bypass_approvals_and_sandbox"
-    )]
-    pub removed_full_auto: bool,
-
     /// Path to a JSON Schema file describing the model's final response shape.
+    /// Not supported with review.
     #[arg(long = "output-schema", value_name = "FILE", global = true)]
     pub output_schema: Option<PathBuf>,
 
     #[clap(skip)]
     pub config_overrides: CliConfigOverrides,
+
+    /// The root already expanded --approve-for-me. Remember it only for migration advice.
+    #[arg(skip)]
+    pub root_auto_review: bool,
 
     /// Specifies color settings for use in the output.
     #[arg(long = "color", value_enum, default_value_t = Color::Auto)]
@@ -85,6 +138,24 @@ pub struct Cli {
     pub prompt: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum CyberAccessProgramCliArg {
+    Standard,
+    DaybreakBlue,
+    DaybreakRed,
+}
+
+impl From<CyberAccessProgramCliArg> for codex_app_server_protocol::CyberAccessProgram {
+    fn from(value: CyberAccessProgramCliArg) -> Self {
+        match value {
+            CyberAccessProgramCliArg::Standard => Self::Standard,
+            CyberAccessProgramCliArg::DaybreakBlue => Self::DaybreakBlue,
+            CyberAccessProgramCliArg::DaybreakRed => Self::DaybreakRed,
+        }
+    }
+}
+
 impl std::ops::Deref for Cli {
     type Target = SharedCliOptions;
 
@@ -96,18 +167,6 @@ impl std::ops::Deref for Cli {
 impl std::ops::DerefMut for Cli {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.shared.0
-    }
-}
-
-impl Cli {
-    pub fn removed_full_auto_warning(&self) -> Option<&'static str> {
-        if self.removed_full_auto {
-            return Some(
-                "warning: `--full-auto` is deprecated; use `--sandbox workspace-write` instead.",
-            );
-        }
-
-        None
     }
 }
 
@@ -160,19 +219,62 @@ fn mark_exec_global_args(cmd: clap::Command) -> clap::Command {
             arg.global(true)
         })
         .mut_arg("bypass_hook_trust", |arg| arg.global(true))
+        .mut_arg("worktree", |arg| arg.global(true))
 }
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Command {
     /// Resume a previous session by id or pick the most recent with --last.
+    #[command(defer(hide_worktree))]
     Resume(ResumeArgs),
 
+    /// Fork a previous session by id into a new session.
+    Fork(ForkArgs),
+
     /// Run a code review against the current repository.
+    #[command(defer(hide_worktree))]
     Review(ReviewArgs),
+}
+
+// Defer until clap has inherited the global flag. Keep parsing it for the targeted errors.
+fn hide_worktree(cmd: clap::Command) -> clap::Command {
+    cmd.mut_arg("worktree", |arg| arg.hide(true))
+}
+
+#[derive(Args, Debug)]
+pub struct ForkArgs {
+    #[command(flatten)]
+    pub(crate) prompt_options: PromptOptions,
+
+    #[command(flatten)]
+    pub(crate) new_conversation: crate::conversation_options::NewConversationOptions,
+
+    /// Conversation/session id (UUID) or thread name to fork.
+    #[arg(value_name = "SESSION_ID")]
+    pub session_id: String,
+
+    /// Optional image(s) to attach to the prompt sent after forking.
+    #[arg(
+        long = "image",
+        short = 'i',
+        value_name = "FILE",
+        value_delimiter = ',',
+        num_args = 1
+    )]
+    pub images: Vec<PathBuf>,
+
+    /// Optional prompt to send after forking. Use `-` to read the prompt from stdin.
+    /// With an explicit prompt, piped stdin is appended as a `<stdin>` block.
+    /// If you open a pipe, close it before waiting for output.
+    #[arg(value_name = "PROMPT", value_hint = clap::ValueHint::Other)]
+    pub prompt: Option<String>,
 }
 
 #[derive(Args, Debug)]
 struct ResumeArgsRaw {
+    #[command(flatten)]
+    pub(crate) prompt_options: PromptOptions,
+
     // Note: This is the direct clap shape. We reinterpret the positional when --last is set
     // so "codex resume --last <prompt>" treats the positional as a prompt, not a session id.
     /// Conversation/session id (UUID) or thread name. UUIDs take precedence if it parses.
@@ -198,13 +300,17 @@ struct ResumeArgsRaw {
     )]
     images: Vec<PathBuf>,
 
-    /// Prompt to send after resuming the session. If `-` is used, read from stdin.
+    /// Prompt to send after resuming. If omitted or `-`, read the prompt from stdin.
+    /// With an explicit prompt, piped stdin is appended as a `<stdin>` block.
+    /// If you open a pipe, close it before waiting for output.
     #[arg(value_name = "PROMPT", value_hint = clap::ValueHint::Other)]
     prompt: Option<String>,
 }
 
 #[derive(Debug)]
 pub struct ResumeArgs {
+    pub(crate) prompt_options: PromptOptions,
+
     /// Conversation/session id (UUID) or thread name. UUIDs take precedence if it parses.
     /// If omitted, use --last to pick the most recent recorded session.
     pub session_id: Option<String>,
@@ -218,7 +324,9 @@ pub struct ResumeArgs {
     /// Optional image(s) to attach to the prompt sent after resuming.
     pub images: Vec<PathBuf>,
 
-    /// Prompt to send after resuming the session. If `-` is used, read from stdin.
+    /// Prompt to send after resuming. If omitted or `-`, read the prompt from stdin.
+    /// With an explicit prompt, piped stdin is appended as a `<stdin>` block.
+    /// If you open a pipe, close it before waiting for output.
     pub prompt: Option<String>,
 }
 
@@ -233,6 +341,7 @@ impl From<ResumeArgsRaw> for ResumeArgs {
         };
         Self {
             session_id,
+            prompt_options: raw.prompt_options,
             last: raw.last,
             all: raw.all,
             images: raw.images,
@@ -264,6 +373,12 @@ impl FromArgMatches for ResumeArgs {
 
 #[derive(Args, Debug)]
 pub struct ReviewArgs {
+    #[command(flatten)]
+    pub(crate) memory: crate::conversation_options::MemoryOptions,
+
+    #[command(flatten)]
+    pub(crate) new_conversation: crate::conversation_options::NewConversationOptions,
+
     /// Review staged, unstaged, and untracked changes.
     #[arg(
         long = "uncommitted",

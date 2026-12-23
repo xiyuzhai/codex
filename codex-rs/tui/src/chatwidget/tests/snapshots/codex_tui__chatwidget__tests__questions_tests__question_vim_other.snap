@@ -1,0 +1,22 @@
+---
+source: tui/src/chatwidget/tests/questions_tests.rs
+expression: "format!(\"NORMAL\\n{normal}\\n\\nSEARCH\\n{search}\")"
+---
+NORMAL
+  Which way?
+
+    1. Named
+  › 2. alpha beta
+       alpha gamma
+                                                                        NORMAL
+  enter send   ⌃] skip   ⇧→ main prompt
+
+SEARCH
+  Which way?
+
+    1. Named
+  › 2. alpha beta
+       alpha gamma
+       /gamma
+                                                                        NORMAL
+  enter send   ⌃] skip   ⇧→ main prompt

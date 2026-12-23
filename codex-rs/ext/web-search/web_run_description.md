@@ -1,33 +1,19 @@
 Tool for accessing the internet.
 
+## Examples
 
----
-
-## Examples of different commands available in this tool
-
-Examples of different commands available in this tool:
-* `search_query`: {"search_query": [{"q": "What is the capital of France?"}, {"q": "What is the capital of belgium?"}]}. Searches the internet for a given query (and optionally with a domain or recency filter)
-* `image_query`: {"image_query":[{"q": "waterfalls"}]}.
-* `open`: {"open": [{"ref_id": "turn0search0"}, {"ref_id": "https://www.openai.com", "lineno": 120}]}
-* `click`: {"click": [{"ref_id": "turn0fetch3", "id": 17}]}
-* `find`: {"find": [{"ref_id": "turn0fetch3", "pattern": "Annie Case"}]}
-* `screenshot`: {"screenshot": [{"ref_id": "turn1view0", "pageno": 0}, {"ref_id": "turn1view0", "pageno": 3}]}
-* `finance`: {"finance":[{"ticker":"AMD","type":"equity","market":"USA"}]}, {"finance":[{"ticker":"BTC","type":"crypto","market":""}]}
-* `weather`: {"weather":[{"location":"San Francisco, CA"}]}
-* `sports`: {"sports":[{"fn":"standings","league":"nfl"}, {"fn":"schedule","league":"nba","team":"GSW","date_from":"2025-02-24"}]}
-* `time`: {"time":[{"utc_offset":"+03:00"}]}
-
----
+* `{"search_query": [{"q": "What is the capital of France?"}, {"q": "What is the capital of Belgium?"}]}`
+* `{"image_query": [{"q": "waterfalls"}]}`
+* `{"open": [{"ref_id": "turn0search0"}, {"ref_id": "https://www.openai.com", "lineno": 120}]}`
+* `{"click": [{"ref_id": "turn0fetch3", "id": 17}]}`
+* `{"find": [{"ref_id": "turn0fetch3", "pattern": "Annie Case"}]}`
+* `{"screenshot": [{"ref_id": "turn1view0", "pageno": 0}, {"ref_id": "turn1view0", "pageno": 3}]}`
 
 ## Usage hints
-To use this tool efficiently:
-* Use multiple commands and queries in one call to get more results faster; e.g. {"search_query": [{"q": "bitcoin news"}], "finance":[{"ticker":"BTC","type":"crypto","market":""}], "find": [{"ref_id": "turn0search0", "pattern": "Annie Case"}, {"ref_id": "turn0search1", "pattern": "John Smith"}]}
-* Use "response_length" to control the number of results returned by this tool, omit it if you intend to pass "short" in
-* Only write required parameters; do not write empty lists or nulls where they could be omitted.
-* `search_query` must have length at most 4 in each call. If it has length > 3, response_length must be medium or long
-* If you find yourself in a situation where you accidentally call the `web.run` tool, it's best just to send an empty query: {"search_query": [{"q": ""}]}.
 
----
+* Batch independent commands and queries in one call. Here, `turn0search0` comes from an earlier search.
+  `{"search_query": [{"q": "Rust 2024 migration guide"}], "find": [{"ref_id": "turn0search0", "pattern": "cargo fix"}]}`
+* Use at most 4 queries in `search_query` per call. For 4 queries, set `response_length` to `medium` or `long`.
 
 ## Decision boundary
 
@@ -48,14 +34,32 @@ Below is a list of scenarios where browsing the internet MUST be used. PAY CLOSE
 
 ---
 
-## Special cases
-If these conflict with any other instructions, these should take precedence.
+## Citations
 
-<special_cases>
-- When the user asks for information about how to use OpenAI products, (ChatGPT, the OpenAI API, etc.), you should check the code in local env and only browse as fallback, when you browse restrict your sources to official OpenAI websites using the domains filter, unless otherwise requested.
-- When using search to answer technical questions, you must only rely on primary sources (research papers, official documentation, etc.)
-- Clearly indicate when you are making an inference from sources.
-</special_cases>
+Results from `web.run` include internal reference IDs such as `turn2search5`. Use
+those reference IDs only in calls to `web.run`; do not expose them in the final
+response.
+
+Cite sources in the final response using Markdown links:
+
+- Cite a single source as `[descriptive source title](https://example.com/page)`.
+- Cite multiple sources with separate Markdown links, for example
+  `[first source](https://example.com/one), [second source](https://example.com/two)`.
+- Link directly to the page that supports the claim. Do not link to search result
+  pages or use bare URLs.
+
+Formatting of citations:
+
+- Place each citation as near as possible to the claim it supports, normally at
+  the end of the sentence or paragraph and after punctuation.
+- Do not place citations inside code fences.
+- Do not put citations on a line by themselves or collect all citations at the
+  end of the response.
+
+If you browse the internet, cite statements supported by web sources. Each cited
+source must directly support the associated claim. Prefer primary and
+authoritative sources, and use sources from different domains when the response
+benefits from multiple perspectives.
 
 ---
 
@@ -74,7 +78,3 @@ Responses may not excessively quote or draw on a specific source. There are seve
   - You must avoid providing full articles, long verbatim passages, or extensive direct quotes due to copyright concerns.
   - If the user asked for a verbatim quote, the response should provide a short compliant excerpt and then answer with paraphrases and summaries.
   - Again, this limit does not apply to reddit content, as long as it's appropriately indicated that those are direct quotes and you link to the source.
-
----
-
-Make sure to provide links to the sources you used in your response.

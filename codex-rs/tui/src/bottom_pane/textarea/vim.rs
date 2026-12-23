@@ -10,6 +10,8 @@ pub(super) enum VimMode {
     Normal,
     /// Insert mode routes input through the regular editor keymap until Escape is pressed.
     Insert,
+    /// Replace mode overwrites existing graphemes through the regular editor keymap.
+    Replace,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +29,20 @@ pub(super) enum VimPending {
         operator: VimOperator,
         scope: VimTextObjectScope,
     },
+    Replace,
+    Find {
+        motion: VimFindMotion,
+        operator: Option<VimOperator>,
+    },
+}
+
+/// Line-local character motions shared by navigation, operators, and dot replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VimFindMotion {
+    Forward,
+    Backward,
+    TillForward,
+    TillBackward,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,14 +82,16 @@ impl TextArea {
         event: KeyEvent,
     ) -> Option<VimTextObjectScope> {
         if self
-            .vim_operator_keymap
+            .keymap
+            .vim_operator
             .select_inner_text_object
             .is_pressed(event)
         {
             return Some(VimTextObjectScope::Inner);
         }
         if self
-            .vim_operator_keymap
+            .keymap
+            .vim_operator
             .select_around_text_object
             .is_pressed(event)
         {
@@ -83,28 +101,28 @@ impl TextArea {
     }
 
     pub(super) fn vim_text_object_for_event(&self, event: KeyEvent) -> Option<VimTextObject> {
-        if self.vim_text_object_keymap.word.is_pressed(event) {
+        if self.keymap.vim_text_object.word.is_pressed(event) {
             return Some(VimTextObject::Word);
         }
-        if self.vim_text_object_keymap.big_word.is_pressed(event) {
+        if self.keymap.vim_text_object.big_word.is_pressed(event) {
             return Some(VimTextObject::BigWord);
         }
-        if self.vim_text_object_keymap.parentheses.is_pressed(event) {
+        if self.keymap.vim_text_object.parentheses.is_pressed(event) {
             return Some(VimTextObject::Parentheses);
         }
-        if self.vim_text_object_keymap.brackets.is_pressed(event) {
+        if self.keymap.vim_text_object.brackets.is_pressed(event) {
             return Some(VimTextObject::Brackets);
         }
-        if self.vim_text_object_keymap.braces.is_pressed(event) {
+        if self.keymap.vim_text_object.braces.is_pressed(event) {
             return Some(VimTextObject::Braces);
         }
-        if self.vim_text_object_keymap.double_quote.is_pressed(event) {
+        if self.keymap.vim_text_object.double_quote.is_pressed(event) {
             return Some(VimTextObject::DoubleQuote);
         }
-        if self.vim_text_object_keymap.single_quote.is_pressed(event) {
+        if self.keymap.vim_text_object.single_quote.is_pressed(event) {
             return Some(VimTextObject::SingleQuote);
         }
-        if self.vim_text_object_keymap.backtick.is_pressed(event) {
+        if self.keymap.vim_text_object.backtick.is_pressed(event) {
             return Some(VimTextObject::Backtick);
         }
         None

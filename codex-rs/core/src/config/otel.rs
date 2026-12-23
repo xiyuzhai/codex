@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt::Display;
 
 use codex_config::types::DEFAULT_OTEL_ENVIRONMENT;
@@ -20,35 +21,55 @@ pub(crate) fn resolve_config(
     let trace_exporter = config.trace_exporter.unwrap_or(OtelExporterKind::None);
     let metrics_exporter = config.metrics_exporter.unwrap_or(OtelExporterKind::Statsig);
     // Provider initialization installs process-global OTEL state. Sanitize
-    // user-editable trace metadata here so malformed config is reported as a
+    // user-editable metadata here so malformed config is reported as a
     // startup warning instead of making startup fail.
-    let span_attributes = resolve_span_attributes(config.span_attributes, startup_warnings);
+    let span_attributes = resolve_attributes(
+        config.span_attributes,
+        "otel.span_attributes",
+        codex_otel::validate_span_attributes,
+        startup_warnings,
+    );
+    let resource_attributes = resolve_attributes(
+        config.resource_attributes,
+        "otel.resource_attributes",
+        codex_otel::validate_resource_attributes,
+        startup_warnings,
+    );
     let tracestate = resolve_tracestate(config.tracestate, startup_warnings);
 
     OtelConfig {
+        headers_helper: config.headers_helper,
+        headers_helper_refresh_interval_ms: config.headers_helper_refresh_interval_ms,
+        tool_result: config.tool_result.unwrap_or_default(),
+        log_sse_deltas: config.log_sse_deltas.unwrap_or(true),
         log_user_prompt,
+        log_agent_responses: config.log_agent_responses.unwrap_or(false),
+        log_guardian_assessments: config.log_guardian_assessments.unwrap_or(false),
         environment,
         exporter,
         trace_exporter,
         metrics_exporter,
         span_attributes,
+        resource_attributes,
         tracestate,
     }
 }
 
-fn resolve_span_attributes(
-    span_attributes: Option<BTreeMap<String, String>>,
+fn resolve_attributes(
+    attributes: Option<HashMap<String, String>>,
+    config_key: &str,
+    validate: fn(&HashMap<String, String>) -> std::io::Result<()>,
     startup_warnings: &mut Vec<String>,
-) -> BTreeMap<String, String> {
-    let Some(span_attributes) = span_attributes else {
-        return BTreeMap::new();
+) -> HashMap<String, String> {
+    let Some(attributes) = attributes else {
+        return HashMap::new();
     };
 
-    let mut valid_attributes = BTreeMap::new();
-    for (key, value) in span_attributes {
-        let attribute = BTreeMap::from([(key.clone(), value.clone())]);
-        if let Err(err) = codex_otel::validate_span_attributes(&attribute) {
-            push_invalid_config_warning("otel.span_attributes", err, startup_warnings);
+    let mut valid_attributes = HashMap::new();
+    for (key, value) in attributes {
+        let attribute = HashMap::from([(key.clone(), value.clone())]);
+        if let Err(err) = validate(&attribute) {
+            push_invalid_config_warning(config_key, err, startup_warnings);
             continue;
         }
         valid_attributes.insert(key, value);

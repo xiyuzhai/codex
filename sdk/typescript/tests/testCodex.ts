@@ -2,6 +2,17 @@ import path from "node:path";
 
 import { Codex } from "../src/codex";
 import type { CodexConfigObject } from "../src/codexOptions";
+import type { ThreadItem } from "../src/items";
+
+// Linux runners may rely on the bundled bubblewrap. Its startup warning
+// precedes the turn and consumes an item ID, even with an empty Codex home.
+export function isBubblewrapWarning(item: ThreadItem) {
+  return (
+    item.type === "error" &&
+    item.severity === "warning" &&
+    item.message.startsWith("Codex could not find bubblewrap on PATH.")
+  );
+}
 
 export const codexExecPath =
   process.env.CODEX_EXEC_PATH ??
@@ -11,6 +22,7 @@ type CreateTestClientOptions = {
   apiKey?: string;
   baseUrl?: string;
   config?: CodexConfigObject;
+  configOverrides?: string[];
   env?: Record<string, string>;
   inheritEnv?: boolean;
 };
@@ -47,6 +59,7 @@ export function createTestClient(options: CreateTestClientOptions = {}): TestCli
       baseUrl: options.baseUrl,
       apiKey: options.apiKey,
       config: mergeTestConfig(options.baseUrl, options.config),
+      configOverrides: options.configOverrides,
       env,
     }),
   };

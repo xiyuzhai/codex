@@ -12,6 +12,7 @@ run a turn::
         print(result.final_response)
 """
 
+from ._output import OutputParseError, ParsedTurnResult
 from ._version import __version__
 from .api import (
     ApprovalMode,
@@ -23,6 +24,7 @@ from .api import (
     ChatgptLoginHandle,
     Codex,
     DeviceCodeLoginHandle,
+    ExternalMessage,
     ImageInput,
     Input,
     InputItem,
@@ -68,10 +70,12 @@ __all__ = [
     "AsyncThread",
     "TurnHandle",
     "AsyncTurnHandle",
+    "ParsedTurnResult",
     "TurnResult",
     "Input",
     "InputItem",
     "RunInput",
+    "ExternalMessage",
     "TextInput",
     "ImageInput",
     "LocalImageInput",
@@ -79,6 +83,7 @@ __all__ = [
     "MentionInput",
     "retry_on_overload",
     "CodexError",
+    "OutputParseError",
     "TransportClosedError",
     "JsonRpcError",
     "CodexRpcError",

@@ -1,83 +1,73 @@
 use crate::function_tool::FunctionCallError;
+use crate::safety::PatchPolicyMatcher;
 use crate::safety::SafetyCheck;
 use crate::safety::assess_patch_safety;
-use crate::session::turn_context::TurnContext;
+use crate::session::step_context::StepContext;
+use crate::session::turn_context::TurnEnvironment;
 use crate::tools::sandboxing::ExecApprovalRequirement;
 use codex_apply_patch::ApplyPatchAction;
 use codex_apply_patch::ApplyPatchFileChange;
 use codex_protocol::protocol::FileChange;
-use codex_protocol::protocol::FileSystemSandboxPolicy;
+use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::PathUri;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-pub(crate) enum InternalApplyPatchInvocation {
-    /// The `apply_patch` call was handled programmatically, without any sort
-    /// of sandbox, because the user explicitly approved it. This is the
-    /// result to use with the `shell` function call that contained `apply_patch`.
-    Output(Result<String, FunctionCallError>),
-
-    /// The `apply_patch` call was approved, either automatically because it
-    /// appears that it should be allowed based on the user's sandbox policy
-    /// *or* because the user explicitly approved it. The runtime realizes the
-    /// patch through the selected environment filesystem.
-    DelegateToRuntime(ApplyPatchRuntimeInvocation),
-}
-
-#[derive(Debug)]
-pub(crate) struct ApplyPatchRuntimeInvocation {
-    pub(crate) action: ApplyPatchAction,
-    pub(crate) auto_approved: bool,
-    pub(crate) exec_approval_requirement: ExecApprovalRequirement,
-}
-
-pub(crate) async fn apply_patch(
-    turn_context: &TurnContext,
-    file_system_sandbox_policy: &FileSystemSandboxPolicy,
-    action: ApplyPatchAction,
-) -> InternalApplyPatchInvocation {
+pub(crate) fn patch_approval_requirement(
+    step_context: &StepContext,
+    turn_environment: &TurnEnvironment,
+    matching: &PatchPolicyMatcher<'_>,
+    action: &ApplyPatchAction,
+) -> Result<ExecApprovalRequirement, FunctionCallError> {
     match assess_patch_safety(
-        &action,
-        turn_context.approval_policy.value(),
-        &turn_context.permission_profile(),
-        file_system_sandbox_policy,
-        &action.cwd,
-        turn_context.windows_sandbox_level,
-    ) {
-        SafetyCheck::AutoApprove {
-            user_explicitly_approved,
-            ..
-        } => InternalApplyPatchInvocation::DelegateToRuntime(ApplyPatchRuntimeInvocation {
-            action,
-            auto_approved: !user_explicitly_approved,
-            exec_approval_requirement: ExecApprovalRequirement::Skip {
-                bypass_sandbox: false,
-                proposed_execpolicy_amendment: None,
-            },
+        action,
+        step_context.settings.approval_policy(),
+        turn_environment.permission_profile(),
+        matching,
+    )
+    .map_err(|error| {
+        FunctionCallError::RespondToModel(format!("failed to check patch permissions: {error}"))
+    })? {
+        SafetyCheck::AutoApprove => Ok(ExecApprovalRequirement::Skip {
+            bypass_sandbox: false,
+            proposed_execpolicy_amendment: None,
         }),
         SafetyCheck::AskUser => {
             // Delegate the approval prompt (including cached approvals) to the
             // tool runtime, consistent with how shell/unified_exec approvals
             // are orchestrator-driven.
-            InternalApplyPatchInvocation::DelegateToRuntime(ApplyPatchRuntimeInvocation {
-                action,
-                auto_approved: false,
-                exec_approval_requirement: ExecApprovalRequirement::NeedsApproval {
-                    reason: None,
-                    proposed_execpolicy_amendment: None,
-                },
+            Ok(ExecApprovalRequirement::NeedsApproval {
+                reason: None,
+                proposed_execpolicy_amendment: None,
             })
         }
-        SafetyCheck::Reject { reason } => InternalApplyPatchInvocation::Output(Err(
-            FunctionCallError::RespondToModel(format!("patch rejected: {reason}")),
-        )),
+        SafetyCheck::Reject { reason } => Err(FunctionCallError::RespondToModel(format!(
+            "patch rejected: {reason}"
+        ))),
     }
+}
+
+fn approval_path(path: &PathUri, cwd: &PathUri) -> Result<String, FunctionCallError> {
+    // An opaque URI can still have an exact native spelling, such as a
+    // POSIX directory called C:. Never approve a lossy replacement.
+    LegacyAppPathString::from_inferred_path_uri_exact(path)
+        .map(LegacyAppPathString::into_string)
+        .or_else(|| cwd.relative_path_to(path))
+        .ok_or_else(ambiguous_patch_path)
+}
+
+fn ambiguous_patch_path() -> FunctionCallError {
+    FunctionCallError::RespondToModel(
+        "Patch rejected because the approval cannot represent the file paths unambiguously".into(),
+    )
 }
 
 pub(crate) fn convert_apply_patch_to_protocol(
     action: &ApplyPatchAction,
-) -> HashMap<PathBuf, FileChange> {
+) -> Result<HashMap<String, FileChange>, FunctionCallError> {
     let mut result = HashMap::with_capacity(action.changes().len());
     for (path, change) in action.changes() {
+        let path = approval_path(path, &action.cwd)?;
         let protocol_change = match change {
             ApplyPatchFileChange::Add { content, .. } => FileChange::Add {
                 content: content.clone(),
@@ -91,12 +81,19 @@ pub(crate) fn convert_apply_patch_to_protocol(
                 new_content: _new_content,
             } => FileChange::Update {
                 unified_diff: unified_diff.clone(),
-                move_path: move_path.clone(),
+                move_path: move_path
+                    .as_ref()
+                    .map(|path| approval_path(path, &action.cwd).map(PathBuf::from))
+                    .transpose()?,
             },
         };
-        result.insert(path.to_path_buf(), protocol_change);
+        // Keep the raw spelling. Windows PathBuf treats the two POSIX files
+        // named `a/b` and `a\b` as the same key.
+        if result.insert(path, protocol_change).is_some() {
+            return Err(ambiguous_patch_path());
+        }
     }
-    result
+    Ok(result)
 }
 
 #[cfg(test)]

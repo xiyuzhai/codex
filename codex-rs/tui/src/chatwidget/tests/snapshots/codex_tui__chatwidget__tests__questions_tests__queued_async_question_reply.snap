@@ -1,0 +1,10 @@
+---
+source: tui/src/chatwidget/tests/questions_tests.rs
+expression: preview
+---
+• Queued follow-up inputs
+  ↳ > Which way?
+
+    !literal answer
+    …
+    ⇧← edit last queued message
