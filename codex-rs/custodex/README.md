@@ -87,3 +87,12 @@ excludes its nested workspace from that glob so the smaller audited dependency
 set can be built with its own lockfile. The merge keeps the extension entry in
 upstream's current lockfile. No core, protocol, app-server or TUI edits.
 Recheck the streaming parser interface and local patch types on each sync.
+
+Round two uses the fork's app-server executable with isolatedDynamicTools.
+The workspace version in Cargo.toml and the local package versions in
+Cargo.lock are set to 0.177.4-restricted.2. This identifies a custom build
+using the native CLI's 0.177.4 compatibility baseline. The development
+placeholder 0.0.0 received a catalog without gpt-6-luna. Source remains
+at the merged upstream revision. The version affects every binary built
+from this branch. Recheck the model catalog and thread/start acknowledgement
+when updating the fork.

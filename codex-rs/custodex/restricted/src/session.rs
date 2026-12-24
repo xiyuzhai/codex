@@ -1,0 +1,129 @@
+use super::*;
+use anyhow::bail;
+use std::io::{BufRead, BufReader};
+
+pub fn run(p: &Policy, model: &str, task: &str, log: &mut fs::File) -> Result<String> {
+    let home = tempfile::tempdir_in("/tmp")?;
+    let server = std::env::current_exe()?.with_file_name("codex-app-server");
+    for exe in [&server, &std::env::current_exe()?] {
+        let real = exe
+            .canonicalize()
+            .context("install fork codex-app-server beside runner")?;
+        ensure!(
+            !p.write.iter().any(|root| real.starts_with(root)),
+            "runner or server in writable root"
+        );
+    }
+    let hash = policy::digest(&server).context("install fork codex-app-server beside runner")?;
+    event(log, json!({"app_server_sha256":hash,"mode":"static-only"}))?;
+    let auth = std::env::home_dir()
+        .context("home")?
+        .join(".codex/auth.json");
+    std::os::unix::fs::symlink(auth, home.path().join("auth.json"))?;
+    let mut child = sandbox::server(&server, home.path())?;
+    let result = (|| {
+        let mut stdin = child.stdin.take().context("stdin")?;
+        let mut send = |v: Value| -> Result<()> {
+            writeln!(stdin, "{v}")?;
+            stdin.flush()?;
+            Ok(())
+        };
+        send(
+            json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"codex_exec","title":"codex-restricted","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}}),
+        )?;
+        let mut answer = String::new();
+        let mut refused = 0;
+        let mut thread = String::new();
+        for line in BufReader::new(child.stdout.take().context("stdout")?).lines() {
+            let msg: Value = serde_json::from_str(&line?)?;
+            if !msg["error"].is_null() {
+                bail!("server error: {}", msg["error"])
+            }
+            let params = &msg["params"];
+            let method = msg["method"].as_str().unwrap_or("");
+            match (method, msg["id"].as_u64()) {
+                ("", Some(1)) => {
+                    send(json!({"method":"initialized"}))?;
+                    let specs=p.tools.iter().map(|name|{
+                        let s=schema(name);
+                        json!({"type":"function","name":format!("restricted_{name}"),"description":s["description"],"inputSchema":s["parameters"]})
+                    }).collect::<Vec<_>>();
+                    send(json!({"id":2,"method":"thread/start","params":{
+                        "model":model,"ephemeral":true,"environments":[],"isolatedDynamicTools":true,
+                        "approvalPolicy":"never","dynamicTools":specs,
+                        "baseInstructions":"You are Codex, a coding agent. Work autonomously through the task using tools, edits and compiler feedback until complete.",
+                        "developerInstructions":format!("Only the supplied restricted tools are available. Paths are relative to {:?}. Write roots {:?}. Read roots {:?}. Allowed programs {:?}.",p.write[0],p.write,p.read,p.programs.keys())
+                    }}))?;
+                }
+                ("", Some(2)) => {
+                    let r = &msg["result"];
+                    ensure!(
+                        r["isolatedDynamicTools"] == true && r["model"] == model,
+                        "server did not confirm dynamic-only tools and requested model"
+                    );
+                    thread = r["thread"]["id"].as_str().context("thread")?.into();
+                    event(
+                        log,
+                        json!({"thread":thread,"isolatedDynamicTools":true,"model":model}),
+                    )?;
+                    send(
+                        json!({"id":3,"method":"turn/start","params":{"threadId":thread,"input":[{"type":"text","text":task}]}}),
+                    )?;
+                }
+                ("item/tool/call", _) => {
+                    ensure!(
+                        !thread.is_empty()
+                            && params["threadId"] == thread
+                            && params["namespace"].is_null(),
+                        "unexpected tool origin"
+                    );
+                    let result = call(p, params, log, &mut refused)?;
+                    send(json!({"id":msg["id"],"result":result}))?;
+                }
+                ("item/completed", _) if params["item"]["type"] == "agentMessage" => {
+                    answer = params["item"]["text"].as_str().context("message")?.into();
+                    event(log, json!({"message":answer}))?;
+                }
+                ("turn/completed", _) => {
+                    ensure!(
+                        !thread.is_empty()
+                            && params["threadId"] == thread
+                            && params["turn"]["status"] == "completed"
+                            && !answer.is_empty(),
+                        "turn failed: {}",
+                        params["turn"]["error"]
+                    );
+                    return Ok(answer);
+                }
+                ("error", _) => event(log, params.clone())?,
+                _ if !method.is_empty() && !msg["id"].is_null() => {
+                    bail!("unexpected server request {method}")
+                }
+                _ => (),
+            }
+        }
+        bail!("app server disconnected")
+    })();
+    let _ = child.kill();
+    child.wait()?;
+    result
+}
+
+pub fn call(p: &Policy, params: &Value, log: &mut fs::File, refused: &mut u64) -> Result<Value> {
+    let result = params["tool"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("restricted_"))
+        .context("unknown tool")
+        .and_then(|name| tools::dispatch(p, name, &params["arguments"]));
+    let denied = result.is_err();
+    let output = result.unwrap_or_else(|e| format!("Denied: {e:#}"));
+    event(log, json!({"call":params,"denied":denied,"output":output}))?;
+    if denied {
+        *refused += 1;
+        ensure!(
+            *refused <= p.limits["max-refusals"],
+            "refusal limit exceeded"
+        )
+    }
+    Ok(json!({"success":!denied,"contentItems":[{"type":"inputText","text":output}]}))
+}

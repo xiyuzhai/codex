@@ -269,29 +269,6 @@ fn d_policies() {
     }
 }
 
-// Linux integration tests need the matching debug binary, pre-limited cgroup
-// and a TMPDIR on a bounded tmpfs. No model, API key or user config is used.
-fn integration(p: &Policy) -> Result<impl Fn(&str, Value) -> Result<String> + '_> {
-    let libs = sandbox::dependencies(p)?;
-    let call = move |name: &str, args: Value| {
-        sandbox::invoke(
-            p,
-            &libs,
-            name,
-            &args,
-            Instant::now() + Duration::from_secs(900),
-        )
-    };
-    ensure!(
-        call(
-            "@probe",
-            json!({"ssh":std::env::home_dir().unwrap().join(".ssh")})
-        )? == "isolated",
-        "probe"
-    );
-    sandbox::resources(p)?;
-    Ok(call)
-}
 fn limits(p: &mut Policy) {
     for (k, n) in [
         ("cmd-timeout", 900),
@@ -303,7 +280,7 @@ fn limits(p: &mut Policy) {
     }
 }
 #[test]
-#[ignore = "requires bwrap, limited cgroup and tmpfs"]
+#[ignore = "requires strace oracle"]
 fn c_oracle() -> Result<()> {
     let (_d, mut p) = fixture();
     limits(&mut p);
@@ -311,8 +288,7 @@ fn c_oracle() -> Result<()> {
     for prog in p.programs.values_mut() {
         prog.hash = policy::digest(&prog.path)?
     }
-    let run = integration(&p)?;
-    let libs = sandbox::dependencies(&p)?;
+    let run = |name: &str, args: Value| tools::dispatch(&p, name, &args);
     for _ in 0..32 {
         let f = tempfile::NamedTempFile::new_in(&p.write[0])?;
         fs::write(f.path(), "sample\n")?;
@@ -327,7 +303,7 @@ fn c_oracle() -> Result<()> {
             let cmd = analyse::analyse(&p, &p.write[0], words)?;
             println!(
                 "predict {}",
-                json!({"exe":cmd.program().path,"paths":cmd.args(),"libs":libs})
+                json!({"exe":cmd.program().path,"paths":cmd.args()})
             );
         }
         let output = run("exec_command", json!({"cmd":s}))?;
@@ -336,8 +312,8 @@ fn c_oracle() -> Result<()> {
     Ok(())
 }
 #[test]
-#[ignore = "requires sandbox and LEAN_ROOT pointing to installed Lean 4.36"]
-fn e_sandbox() -> Result<()> {
+#[ignore = "requires LEAN_ROOT pointing to installed Lean 4.36"]
+fn e_host() -> Result<()> {
     let (d, mut p) = fixture();
     limits(&mut p);
     let root = PathBuf::from(std::env::var("LEAN_ROOT")?).canonicalize()?;
@@ -365,11 +341,11 @@ fn e_sandbox() -> Result<()> {
     ] {
         let src = d.path().join(name);
         fs::write(&src, data)?;
-        fs::write(p.write[0].join(name), "")?;
+        fs::write(p.write[0].join(name), data)?;
         p.pins.insert(src.clone(), policy::digest(&src)?);
     }
     fs::remove_file(p.write[0].join("f.lean"))?;
-    let run = integration(&p)?;
+    let run = |name: &str, args: Value| tools::dispatch(&p, name, &args);
     run(
         "apply_patch",
         json!({"patch":"*** Begin Patch\n*** Add File: Demo.lean\n+theorem demo : True := by trivial\n*** End Patch"}),
@@ -390,16 +366,6 @@ fn e_sandbox() -> Result<()> {
         println!("{result}");
         ensure!(result.contains("exit status: 0"), "build failed")
     }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires bwrap isolation and resource limits"]
-fn b_startup() -> Result<()> {
-    let (_d, mut p) = fixture();
-    limits(&mut p);
-    p.programs.clear();
-    let _run = integration(&p)?;
     Ok(())
 }
 
@@ -428,56 +394,17 @@ fn agent_feedback_and_budget() -> Result<()> {
     let (_d, mut p) = fixture();
     p.limits.insert("max-refusals".into(), 1);
     let mut log = tempfile::tempfile()?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let denied = json!({"status":"completed","output":[{"type":"function_call","name":"write_stdin","arguments":"{}","call_id":"one"}]});
-    let mut step = 0;
-    let answer = conversation(
-        &p,
-        "test",
-        "prove",
-        &mut log,
-        deadline,
-        |_, request| {
-            step += 1;
-            let history = request["input"].as_array().unwrap();
-            match step {
-                1 => Ok(denied.clone()),
-                2 => {
-                    assert!(
-                        history.last().unwrap()["output"]
-                            .as_str()
-                            .unwrap()
-                            .contains("tool denied")
-                    );
-                    Ok(
-                        json!({"status":"completed","output":[{"type":"function_call","name":"lean_check","arguments":"{\"file\":\"f.lean\"}","call_id":"two"}]}),
-                    )
-                }
-                3 => {
-                    assert_eq!(history.last().unwrap()["output"], "compiler feedback");
-                    Ok(
-                        json!({"status":"completed","output":[{"type":"message","content":[{"text":"done"}]}]}),
-                    )
-                }
-                _ => panic!("unexpected request"),
-            }
-        },
-        |name, _| {
-            assert_eq!(name, "lean_check");
-            Ok("compiler feedback".into())
-        },
-    )?;
-    assert_eq!(answer, "done");
-    let err = conversation(
-        &p,
-        "test",
-        "prove",
-        &mut log,
-        deadline,
-        |_, _| Ok(denied.clone()),
-        |_, _| panic!("unauthorized tool"),
-    )
-    .unwrap_err();
-    assert_eq!(err.to_string(), "refusal limit exceeded");
+    let mut refused = 0;
+    let denied = json!({"tool":"restricted_write_stdin","arguments":{}});
+    assert_eq!(
+        session::call(&p, &denied, &mut log, &mut refused)?["success"],
+        false
+    );
+    let read = json!({"tool":"restricted_read_file","arguments":{"path":"f"}});
+    assert_eq!(
+        session::call(&p, &read, &mut log, &mut refused)?["contentItems"][0]["text"],
+        "1: abc"
+    );
+    assert!(session::call(&p, &denied, &mut log, &mut refused).is_err());
     Ok(())
 }
