@@ -153,9 +153,56 @@ fn check_arg(p: &Policy, cwd: &Path, s: &str, a: &Arg) -> Result<String> {
                 .context("unicode")?
                 .into());
         }
-        Arg::Optional(inner) => return check_arg(p, cwd, s, inner),
+        Arg::Optional(_) | Arg::Flag(..) => bail!("expected single argument"),
     }
     Ok(s.into())
+}
+// Each position retains one validated argv prefix. All remaining checks depend
+// only on the unconsumed input, avoiding exponential optional backtracking.
+fn match_args(p: &Policy, cwd: &Path, args: &[&str], spec: &[Arg]) -> Result<Vec<String>> {
+    use std::collections::BTreeMap;
+    let mut states = BTreeMap::from([(0, Vec::new())]);
+    for rule in spec {
+        let mut next = BTreeMap::new();
+        for (i, mut prefix) in states {
+            let rule = if let Arg::Optional(inner) = rule {
+                next.entry(i).or_insert_with(|| prefix.clone());
+                inner.as_ref()
+            } else {
+                rule
+            };
+            let Some(&s) = args.get(i) else { continue };
+            let mut end = i + 1;
+            if let Arg::Flag(name, value) = rule {
+                if s == name {
+                    let Some(raw) = args.get(end) else { continue };
+                    let Ok(v) = check_arg(p, cwd, raw, value) else {
+                        continue;
+                    };
+                    prefix.extend([name.clone(), v]);
+                    end += 1;
+                } else if let Some(raw) = s.strip_prefix(name).and_then(|s| s.strip_prefix('=')) {
+                    let Ok(v) = check_arg(p, cwd, raw, value) else {
+                        continue;
+                    };
+                    prefix.push(format!("{name}={v}"));
+                } else {
+                    continue;
+                }
+            } else {
+                let Ok(v) = check_arg(p, cwd, s, rule) else {
+                    continue;
+                };
+                prefix.push(v);
+            }
+            next.entry(end).or_insert(prefix);
+        }
+        ensure!(!next.is_empty(), "argument denied by policy: {rule:?}");
+        states = next;
+    }
+    states
+        .remove(&args.len())
+        .context("extra or missing argument")
 }
 pub fn analyse<'a>(p: &'a Policy, cwd: &Path, words: &[String]) -> Result<AnalysedCommand<'a>> {
     let (name, rest) = words.split_first().context("empty")?;
@@ -170,6 +217,7 @@ pub fn analyse<'a>(p: &'a Policy, cwd: &Path, words: &[String]) -> Result<Analys
         output: None,
         merge: false,
     };
+    let mut args = vec![];
     let mut it = rest.iter();
     while let Some(w) = it.next() {
         match w.as_str() {
@@ -189,18 +237,10 @@ pub fn analyse<'a>(p: &'a Policy, cwd: &Path, words: &[String]) -> Result<Analys
                 ensure!(!cmd.merge, "duplicate redirect");
                 cmd.merge = true
             }
-            _ => {
-                let a = program.args.get(cmd.args.len()).context("extra argument")?;
-                cmd.args.push(check_arg(p, cwd, literal(w)?, a)?)
-            }
+            _ => args.push(literal(w)?),
         }
     }
-    ensure!(
-        program.args[cmd.args.len()..]
-            .iter()
-            .all(|a| matches!(a, Arg::Optional(_))),
-        "missing argument"
-    );
+    cmd.args = match_args(p, cwd, &args, &program.args)?;
     if matches!(name.as_str(), "lean" | "lake") {
         ensure!(
             cmd.input.is_none() && cmd.output.is_none() && !cmd.merge,

@@ -41,6 +41,9 @@ pub fn validate(p: &Policy, name: &str, args: &Value) -> Result<()> {
 }
 fn open(p: &Policy, path: &Path, flags: i32) -> Result<File> {
     let write = flags & libc::O_WRONLY != 0;
+    if write {
+        p.resolve(path, path.to_str().context("unicode")?, true)?;
+    }
     let root = p
         .write
         .iter()
@@ -212,9 +215,6 @@ pub fn dispatch(p: &Policy, name: &str, a: &Value) -> Result<String> {
                     .map(|w| analyse::analyse(p, &cwd, w))
                     .collect::<Result<Vec<_>>>()
             };
-            for segment in &segments {
-                check(segment)?;
-            }
             let mut success = true;
             let mut log = String::new();
             for segment in &segments {

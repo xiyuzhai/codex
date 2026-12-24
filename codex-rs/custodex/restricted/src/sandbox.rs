@@ -48,6 +48,12 @@ fn guard(p: &Policy, path: &Path) -> Result<()> {
     Ok(())
 }
 fn guard_lake(p: &Policy, cwd: &Path) -> Result<()> {
+    ensure!(
+        !p.read
+            .iter()
+            .any(|r| cwd.starts_with(r) || r.starts_with(cwd)),
+        "Lake needs an independently writable project"
+    );
     ensure!(cwd == p.write[0], "fixed Lake project required");
     for name in ["lakefile.toml", "lake-manifest.json", "lean-toolchain"] {
         let (path, h) = p

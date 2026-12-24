@@ -217,7 +217,9 @@ fn d_policies() {
         "(exec (program \"/usr/bin/cat\" (sha256 \"bad\") (argv (seq))))",
         "(read \"/\")",
         &format!("(read \"{}\")", home.display()),
-        &format!("(read \"{w}\")"),
+        &format!("(write \"{w}\")"),
+        "(env (\"BAD=KEY\" \"1\"))",
+        "(env (\"FOO\" \"1\") (\"FOO\" \"2\"))",
     ] {
         fs::write(&file, format!("(policy \"test\" {base} {field})")).unwrap();
         println!(
@@ -312,7 +314,7 @@ fn c_oracle() -> Result<()> {
     Ok(())
 }
 #[test]
-#[ignore = "requires LEAN_ROOT pointing to installed Lean 4.36"]
+#[ignore = "requires LEAN_ROOT pointing to installed Lean 4.35 or 4.36"]
 fn e_host() -> Result<()> {
     let (d, mut p) = fixture();
     limits(&mut p);
@@ -328,12 +330,15 @@ fn e_host() -> Result<()> {
         .insert("LEAN_SYSROOT".into(), root.to_string_lossy().into());
     p.env
         .insert("PATH".into(), root.join("bin").to_string_lossy().into());
+    let toolchain =
+        std::env::var("LEAN_TOOLCHAIN").unwrap_or_else(|_| "leanprover/lean4:v4.36.0".into());
+    println!("testing {} with {toolchain}", root.display());
     for (name, data) in [
         (
             "lakefile.toml",
             "name = \"Demo\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\n",
         ),
-        ("lean-toolchain", "leanprover/lean4:v4.36.0\n"),
+        ("lean-toolchain", toolchain.as_str()),
         (
             "lake-manifest.json",
             r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[],"name":"Demo","lakeDir":".lake"}"#,
@@ -348,7 +353,7 @@ fn e_host() -> Result<()> {
     let run = |name: &str, args: Value| tools::dispatch(&p, name, &args);
     run(
         "apply_patch",
-        json!({"patch":"*** Begin Patch\n*** Add File: Demo.lean\n+theorem demo : True := by trivial\n*** End Patch"}),
+        json!({"patch":"*** Begin Patch\n*** Add File: Demo.lean\n+/-- hello -/\n+@[simp] theorem demo : True := by trivial\n+#print axioms demo\n*** End Patch"}),
     )?;
     println!("{}", run("list_dir", json!({"path":"."}))?);
     for name in ["read_file", "grep"] {
@@ -406,5 +411,92 @@ fn agent_feedback_and_budget() -> Result<()> {
         "1: abc"
     );
     assert!(session::call(&p, &denied, &mut log, &mut refused).is_err());
+    Ok(())
+}
+
+#[test]
+fn e_policy_and_chains() -> Result<()> {
+    let (d, fixture) = fixture();
+    let w = &fixture.write[0];
+    let locked = w.join("locked");
+    fs::create_dir(&locked)?;
+    fs::write(locked.join("input"), "content")?;
+    let out = d.path().join("out");
+    fs::create_dir(&out)?;
+    let file = d.path().join("policy");
+    let program = |name: &str, spec: &str| {
+        let path = Path::new("/usr/bin").join(name);
+        format!(
+            r#"(program "{}" (sha256 "{}") (argv (seq {spec})))"#,
+            path.display(),
+            policy::digest(&path).unwrap()
+        )
+    };
+    let policy = format!(
+        r#"(policy "test" (write "{}") (read "{}") {LIMITS}
+        (tools exec_command apply_patch) (env ("CUSTOM_KEY" "fixed"))
+        (exec {} {} {} {}))"#,
+        w.display(),
+        locked.display(),
+        program("cat", r#"(opt "-n") (opt "--") (path read "")"#),
+        program("false", ""),
+        program("printenv", r#""CUSTOM_KEY""#),
+        program(
+            "sort",
+            r#"(opt "-ru") (opt (flag "--output" (path write ".txt"))) (path read "")"#
+        )
+    );
+    fs::write(&file, &policy)?;
+    let load = || Policy::load(&file, &out, &d.path().join("home"));
+    let p = load()?;
+    let run = |cmd: &str| tools::dispatch(&p, "exec_command", &json!({"cmd":cmd}));
+    for (cmd, expected) in [
+        ("cat -- f > made && cat made", "abc"),
+        ("false || cat -n -- f > numbered && cat numbered", "abc"),
+        ("cat f || cat absent", "abc"),
+        ("printenv CUSTOM_KEY", "fixed"),
+        (
+            "sort -ru --output=sorted.txt locked/input && cat sorted.txt",
+            "content",
+        ),
+        ("sort --output other.txt f && cat other.txt", "abc"),
+    ] {
+        let output = run(cmd)?;
+        ensure!(output.contains(expected), "{cmd}: {output}");
+        println!("allowed {cmd}");
+    }
+    for cmd in [
+        "sort --out=bad.txt f",
+        "sort --output=/etc/bad.txt f",
+        "sort -ur f",
+        "cat f > locked/input",
+        "cat f && cat absent",
+        "sort --output locked/new.txt f",
+    ] {
+        println!("refused {cmd}: {}", run(cmd).unwrap_err());
+    }
+    assert!(
+        tools::dispatch(
+            &p,
+            "apply_patch",
+            &json!({"patch":"*** Begin Patch\n*** Add File: locked/no\n+x\n*** End Patch"})
+        )
+        .is_err()
+    );
+    for root in [w.clone(), locked.clone()] {
+        let text = policy
+            .replace(
+                &format!(r#"(read "{}")"#, locked.display()),
+                &format!(r#"(read "{}")"#, w.display()),
+            )
+            .replace(
+                &format!(r#"(write "{}")"#, w.display()),
+                &format!(r#"(write "{}")"#, root.display()),
+            );
+        fs::write(&file, text)?;
+        let p = load()?;
+        assert!(p.resolve(w, "locked/input", false).is_ok());
+        assert!(p.resolve(w, "locked/input", true).is_err());
+    }
     Ok(())
 }

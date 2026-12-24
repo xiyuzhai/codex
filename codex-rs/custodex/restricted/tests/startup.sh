@@ -29,7 +29,7 @@ hashes = set()
 for mode in ('clean', 'hostile'):
     events = [json.loads(line) for line in (root/mode/'events.jsonl').read_text().splitlines()]
     hashes.add(events[0]['policy_sha256'])
-    assert events[-1]['exit_code'] == 0 and events[2]['isolatedDynamicTools']
+    assert events[-1]['exit_code'] == 0 and any(e.get('isolatedDynamicTools') for e in events) and events[2]['base_instructions_bytes'] > 1000
     calls = [e for e in events if 'call' in e]
     assert calls and all(e['call']['tool'] == 'restricted_list_dir' and 'test-marker' in e['output'] for e in calls)
 assert len(hashes) == 1

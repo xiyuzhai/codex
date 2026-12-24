@@ -5,7 +5,9 @@ native ChatGPT login at ~/.codex/auth.json. A private temporary home keeps
 ambient configuration and project instructions out of the session. The
 runner requires confirmation of an ephemeral dynamic-only thread and the
 requested model before submitting the task. Codex core handles the agent
-loop. Each dynamic tool uses the restricted_ prefix and passes through Rust
+loop. After model/list the runner reads the requested model's full instruction
+template from the private server catalog and supplies it to the isolated
+thread. A missing catalog or prompt stops startup. Each dynamic tool uses the restricted_ prefix and passes through Rust
 validation and dispatch. There is no alternate shell or API-key loop.
 
 **Static checks only.** Tools run directly on the host. Use trusted inputs,
@@ -49,8 +51,10 @@ go back to the model for correction. The loop has no fixed turn limit.
 ## Policy surface
 
 Each file has a named policy form. Includes are relative to their parent and
-add declarations. Duplicates, cycles, traversal and overlapping roots are
-rejected. All six limits are required. Bare sizes are bytes and G means GiB.
+add declarations. Duplicate definitions, cycles and traversal are rejected.
+A read root makes every path beneath it read-only even when a write root
+covers the same path. Lake requires a project disjoint from read roots
+because its output paths are implicit. All six limits are required. Bare sizes are bytes and G means GiB.
 The first write root is the default working directory. Write roots are also
 readable. Only listed tools are registered. No MCP, profiles, skills, hooks,
 subagents, session resume, image viewer, arbitrary stdin or escalation flags.
@@ -67,20 +71,39 @@ subagents, session resume, image viewer, arbitrary stdin or escalation flags.
   are supported. Declare trusted, prebuilt import roots and allowed module
   names. The guard loads these modules for their parser extensions.
   The embedded Guard.lean uses the toolchain parser without elaborating
-  task commands. Lake scans workspace Lean sources before building. This
+  task commands. Declaration docstrings work on both Lean 4.35 and 4.36.
+  Supported modifiers include private, protected, noncomputable, partial
+  and plain simp and reducible attributes. Built-in #print commands include
+  #print axioms. Lake scans workspace Lean sources before building. This
   conservative guard can reject valid Lean. It cannot certify arbitrary
   tactics, dependency loading, or that the entire build graph uses only
   trusted precompiled inputs.
 * For command mode explicitly add (tools exec_command) and an exec block.
-  Program names are limited to cat, wc, head, sort, uniq, true, false, lean
-  and lake. An example program is
-  `(program "/usr/bin/cat" (sha256 "HEX") (argv (seq (path read ""))))`.
-  Grammar tokens are exact quoted literals including flags, (target),
-  (path read ".suffix"), (path write ".suffix") and one trailing (opt ...).
-  No scripts. A command must use a bare program name. Separate operators
-  with spaces. Supported operators are |, &&, ||, <, >, >> and 2>&1.
-  Compiler commands additionally require the corresponding builtin tool.
-  Each segment is checked again immediately before execution.
+  Programs are trusted native ELF files keyed by basename and pinned by
+  absolute path and SHA-256. Scripts are unsupported. Choose programs and
+  arguments carefully. Interpreters, programs that invoke other commands,
+  environment variables that load code, and flags with implicit file access
+  can defeat your policy. Use only trusted fixed environment values. Keys
+  use ASCII letters, digits and underscores and cannot start with a digit.
+  No parent environment is inherited by tool commands.
+
+  ```lisp
+  (program "/usr/bin/sort" (sha256 "HEX")
+    (argv (seq (opt "-ru") (opt (flag "--output" (path write ".txt")))
+               (opt "--") (path read ".txt"))))
+  ```
+
+  Each seq entry matches in order. Use exact quoted literals for switches,
+  including combined short options and --. Values can be literals, (target),
+  (path read ".suffix") or (path write ".suffix"). A typed flag consumes
+  its exact name and a value, separately or joined with =. An opt wraps
+  one entry anywhere in the sequence. Avoid ambiguous signatures. Use path
+  types for all file operands so the runner can check and normalize them.
+  Use a bare program name. Separate operators with spaces. Supported
+  operators are |, &&, ||, <, >, >> and 2>&1. Compiler commands additionally
+  require the corresponding builtin tool. Syntax is checked up front.
+  Only selected pipelines are analyzed, immediately before execution.
+  If a later check fails, earlier effects remain.
 * Review outputs before downstream use. Treat generated code as untrusted.
 
 ## Verification
@@ -93,8 +116,11 @@ compares randomized cat and wc pipelines against strace.
 ```sh
 bash tests/startup.sh
 python3 tests/oracle.py /tmp/new-trace-directory
-LEAN_ROOT=/opt/lean cargo test --locked tests::e_host -- --ignored --nocapture
-LEAN_SYSROOT=/opt/lean PATH=/opt/lean/bin:$PATH bash tests/lean.sh
+for version in 4.35.0 4.36.0; do
+  export LEAN_ROOT="$HOME/.elan/toolchains/leanprover--lean4---v$version"
+  LEAN_TOOLCHAIN="leanprover/lean4:v$version" cargo test --locked tests::e_ -- --include-ignored --nocapture
+  LEAN_SYSROOT="$LEAN_ROOT" PATH="$LEAN_ROOT/bin:$PATH" bash tests/lean.sh
+done
 ```
 
 The tracked Linux aarch64 runner in bin also needs a sibling codex-app-server

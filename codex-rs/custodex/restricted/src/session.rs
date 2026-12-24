@@ -44,6 +44,28 @@ pub fn run(p: &Policy, model: &str, task: &str, log: &mut fs::File) -> Result<St
             match (method, msg["id"].as_u64()) {
                 ("", Some(1)) => {
                     send(json!({"method":"initialized"}))?;
+                    send(json!({"id":4,"method":"model/list","params":{"includeHidden":true}}))?;
+                }
+                ("", Some(4)) => {
+                    // The server populates its private catalog on model/list.
+                    // Match the literal template used by the stock model provider.
+                    let catalog: Value =
+                        serde_json::from_slice(&fs::read(home.path().join("models_cache.json"))?)?;
+                    let entry = catalog["models"]
+                        .as_array()
+                        .context("model catalog")?
+                        .iter()
+                        .find(|m| m["slug"] == model)
+                        .context("requested model absent from catalog")?;
+                    let base = entry["model_messages"]["instructions_template"]
+                        .as_str()
+                        .or_else(|| entry["base_instructions"].as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .context("missing model instructions")?;
+                    event(
+                        log,
+                        json!({"base_instructions_bytes":base.len(),"source":"server model catalog"}),
+                    )?;
                     let specs=p.tools.iter().map(|name|{
                         let s=schema(name);
                         json!({"type":"function","name":format!("restricted_{name}"),"description":s["description"],"inputSchema":s["parameters"]})
@@ -51,8 +73,8 @@ pub fn run(p: &Policy, model: &str, task: &str, log: &mut fs::File) -> Result<St
                     send(json!({"id":2,"method":"thread/start","params":{
                         "model":model,"ephemeral":true,"environments":[],"isolatedDynamicTools":true,
                         "approvalPolicy":"never","dynamicTools":specs,
-                        "baseInstructions":"You are Codex, a coding agent. Work autonomously through the task using tools, edits and compiler feedback until complete.",
-                        "developerInstructions":format!("Only the supplied restricted tools are available. Paths are relative to {:?}. Write roots {:?}. Read roots {:?}. Allowed programs {:?}.",p.write[0],p.write,p.read,p.programs.keys())
+                        "baseInstructions":base,
+                        "developerInstructions":format!("Use restricted_apply_patch with a JSON patch string for edits when enabled. Only the supplied restricted tools are available. Paths are relative to {:?}. Write roots {:?}. Read roots {:?}. Allowed programs {:?}.",p.write[0],p.write,p.read,p.programs.keys())
                     }}))?;
                 }
                 ("", Some(2)) => {

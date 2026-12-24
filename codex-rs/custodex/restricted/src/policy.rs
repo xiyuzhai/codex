@@ -79,6 +79,7 @@ impl Form {
 pub enum Arg {
     Exact(String),
     Target,
+    Flag(String, Box<Arg>),
     File { write: bool, suffix: String },
     Optional(Box<Arg>),
 }
@@ -94,7 +95,24 @@ fn argument(f: &Form) -> Result<Arg> {
                 suffix: ext.clone(),
             }
         }
-        ("opt", [inner]) => Arg::Optional(Box::new(argument(inner)?)),
+        ("flag", [Text(name), value])
+            if name.starts_with('-')
+                && name.len() > 1
+                && !name.contains('=')
+                && !name.chars().any(char::is_whitespace) =>
+        {
+            let a = argument(value)?;
+            ensure!(
+                !matches!(a, Arg::Optional(_) | Arg::Flag(..)),
+                "expected flag value type"
+            );
+            Arg::Flag(name.clone(), Box::new(a))
+        }
+        ("opt", [inner]) => {
+            let a = argument(inner)?;
+            ensure!(!matches!(a, Arg::Optional(_)), "nested optional");
+            Arg::Optional(Box::new(a))
+        }
         _ => bail!("invalid argv grammar"),
     })
 }
@@ -222,10 +240,9 @@ impl Policy {
                             bail!("env pair")
                         };
                         ensure!(
-                            matches!(
-                                k.as_str(),
-                                "HOME" | "LEAN_PATH" | "LEAN_SYSROOT" | "LANG" | "PATH"
-                            ) && self.env.insert(k.clone(), value.clone()).is_none(),
+                            k.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                && self.env.insert(k.clone(), value.clone()).is_none(),
                             "invalid/duplicate env"
                         )
                     }
@@ -297,23 +314,11 @@ impl Policy {
                             .and_then(|p| p.to_str())
                             .context("program name")?
                             .to_owned();
-                        ensure!(
-                            matches!(
-                                name.as_str(),
-                                "lean"
-                                    | "lake"
-                                    | "cat"
-                                    | "wc"
-                                    | "head"
-                                    | "sort"
-                                    | "uniq"
-                                    | "true"
-                                    | "false"
-                            ),
-                            "unsupported program"
-                        );
+                        use std::io::Read;
+                        let mut magic = [0; 4];
+                        fs::File::open(&path)?.read_exact(&mut magic)?;
+                        ensure!(&magic == b"\x7fELF", "expected native executable");
                         let args = spec.iter().map(argument).collect::<Result<Vec<_>>>()?;
-                        ensure!(args.iter().enumerate().all(|(i,a)|!matches!(a,Arg::Optional(_))||i+1==args.len()),"optional must be last");
                         ensure!(digest(&path)? == *hash, "hash mismatch for {s}");
                         ensure!(
                             self.programs
@@ -393,10 +398,11 @@ impl Policy {
                 d.display()
             );
             ensure!(
-                !roots[..i]
-                    .iter()
-                    .any(|r| d.starts_with(r) || r.starts_with(d)),
-                "overlap"
+                !roots[..i].contains(d)
+                    || (i >= p.read.len()
+                        && p.read.contains(d)
+                        && !p.write[..i - p.read.len()].contains(d)),
+                "duplicate root"
             );
             ensure!(
                 !out.starts_with(d) && !d.starts_with(&out),
@@ -418,6 +424,10 @@ impl Policy {
         }
         for d in &p.write {
             if !d.exists() {
+                ensure!(
+                    !p.read.iter().any(|r| d.starts_with(r)),
+                    "cannot create a read-only root"
+                );
                 fs::create_dir(d)?
             }
         }
@@ -435,6 +445,10 @@ impl Policy {
                 || (!write && self.read.iter().any(|r| path.starts_with(r))),
             "path outside {} roots: {s}",
             if write { "write" } else { "read" }
+        );
+        ensure!(
+            !write || !self.read.iter().any(|r| path.starts_with(r)),
+            "read-only overlap"
         );
         if write && !path.try_exists()? {
             ensure!(
