@@ -48,6 +48,33 @@ final event. Argument and policy errors can occur before logging starts.
 Refusal overflow terminates the run. Keep the logs private. Tool errors
 go back to the model for correction. The loop has no fixed turn limit.
 
+## Session parity
+
+Version 0.5 sends the user thread source, exec turn trigger and the standard
+access program when listed for the model. The catalog event logs defaults.
+Effort, summary and verbosity remain under Codex core control. The runner
+submits a separate user environment message before the task, using the first
+write root, local date and system time zone. It describes this Linux host's
+bash shell and disabled OS sandbox. The actual tool list and policy determine
+which operations are available. The app server stays in its private home and
+receives no local executors. Use a UTF-8 workspace path and a configured
+system time zone.
+
+To compare captures, point each client at a controlled loopback Responses
+fixture with the same frozen model catalog and identical task. Keep the
+bodies private and discard authentication headers. Select the first
+generating response.create frame from each connection, skipping empty
+generate=false prewarms. Run the following from this directory.
+
+```sh
+python3 tests/compare_requests.py stock.json restricted.json "$stock_root" "$restricted_root"
+```
+
+This checks generation fields, base text, environment, task, stable turn
+metadata and the restricted function namespace. Tool declarations, related
+developer messages, per-message provenance and transport identifiers differ.
+Use the live startup test to check actual dispatch.
+
 ## Policy surface
 
 Each file has a named policy form. Includes are relative to their parent and

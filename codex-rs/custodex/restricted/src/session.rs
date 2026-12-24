@@ -2,6 +2,29 @@ use super::*;
 use anyhow::bail;
 use std::io::{BufRead, BufReader};
 
+// Explicit isolation deliberately omits local environments. Describe the
+// policy workspace without granting the server a local executor or loading
+// workspace config, hooks, or project instructions.
+fn environment_context(root: &std::path::Path) -> Result<String> {
+    let cwd = root
+        .to_str()
+        .context("workspace path must be UTF-8")?
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let date = chrono::Local::now().date_naive();
+    let zone = iana_time_zone::get_timezone().context("local time zone")?;
+    Ok(format!(
+        r#"<environment_context>
+  <cwd>{cwd}</cwd>
+  <shell>bash</shell>
+  <current_date>{date}</current_date>
+  <timezone>{zone}</timezone>
+  <filesystem><workspace_roots><root>{cwd}</root></workspace_roots><permission_profile type="disabled"><file_system type="unrestricted" /></permission_profile></filesystem>
+</environment_context>"#
+    ))
+}
+
 pub fn run(p: &Policy, model: &str, task: &str, log: &mut fs::File) -> Result<String> {
     let home = tempfile::tempdir_in("/tmp")?;
     let server = std::env::current_exe()?.with_file_name("codex-app-server");
@@ -33,6 +56,7 @@ pub fn run(p: &Policy, model: &str, task: &str, log: &mut fs::File) -> Result<St
         )?;
         let mut answer = String::new();
         let mut refused = 0;
+        let mut access = Value::Null;
         let mut thread = String::new();
         for line in BufReader::new(child.stdout.take().context("stdout")?).lines() {
             let msg: Value = serde_json::from_str(&line?)?;
@@ -57,6 +81,12 @@ pub fn run(p: &Policy, model: &str, task: &str, log: &mut fs::File) -> Result<St
                         .iter()
                         .find(|m| m["slug"] == model)
                         .context("requested model absent from catalog")?;
+                    if entry["available_access_programs"]["cyber"]
+                        .as_array()
+                        .is_some_and(|programs| programs.iter().any(|v| v == "standard"))
+                    {
+                        access = json!("standard");
+                    }
                     let base = entry["model_messages"]["instructions_template"]
                         .as_str()
                         .or_else(|| entry["base_instructions"].as_str())
@@ -64,17 +94,17 @@ pub fn run(p: &Policy, model: &str, task: &str, log: &mut fs::File) -> Result<St
                         .context("missing model instructions")?;
                     event(
                         log,
-                        json!({"base_instructions_bytes":base.len(),"source":"server model catalog"}),
+                        json!({"base_instructions_bytes":base.len(),"source":"server model catalog","effort_default":entry["default_reasoning_level"],"summary_default":entry["default_reasoning_summary"],"verbosity_default":entry["default_verbosity"],"cyber_access_program":access}),
                     )?;
                     let specs=p.tools.iter().map(|name|{
                         let s=schema(name);
                         json!({"type":"function","name":format!("restricted_{name}"),"description":s["description"],"inputSchema":s["parameters"]})
                     }).collect::<Vec<_>>();
                     send(json!({"id":2,"method":"thread/start","params":{
-                        "model":model,"ephemeral":true,"environments":[],"isolatedDynamicTools":true,
+                        "model":model,"threadSource":"user","ephemeral":true,"environments":[],"isolatedDynamicTools":true,
                         "approvalPolicy":"never","dynamicTools":specs,
                         "baseInstructions":base,
-                        "developerInstructions":format!("Use restricted_lean_edit for Lean edits and immediate compiler feedback when enabled, or restricted_apply_patch for patches. Only the supplied restricted tools are available. Paths are relative to {:?}. Write roots {:?}. Read roots {:?}. Allowed programs {:?}.",p.write[0],p.write,p.read,p.programs.keys())
+                        "developerInstructions":format!("<permissions instructions>\nFilesystem sandboxing is disabled. Approval policy is currently never. Only the supplied restricted tools are available. Paths are relative to the workspace. Write roots {:?}. Read roots {:?}. Allowed programs {:?}.\n</permissions instructions>",p.write,p.read,p.programs.keys())
                     }}))?;
                 }
                 ("", Some(2)) => {
@@ -88,8 +118,15 @@ pub fn run(p: &Policy, model: &str, task: &str, log: &mut fs::File) -> Result<St
                         log,
                         json!({"thread":thread,"isolatedDynamicTools":true,"model":model}),
                     )?;
+                    let context = environment_context(&p.write[0])?;
+                    send(json!({"id":5,"method":"thread/inject_items","params":{
+                        "threadId":thread,"items":[{"type":"message","role":"user",
+                        "content":[{"type":"input_text","text":context}]}]
+                    }}))?;
+                }
+                ("", Some(5)) => {
                     send(
-                        json!({"id":3,"method":"turn/start","params":{"threadId":thread,"input":[{"type":"text","text":task}]}}),
+                        json!({"id":3,"method":"turn/start","params":{"threadId":thread,"turnTrigger":"exec","cyberAccessProgram":access,"input":[{"type":"text","text":task}]}}),
                     )?;
                 }
                 ("item/tool/call", _) => {
