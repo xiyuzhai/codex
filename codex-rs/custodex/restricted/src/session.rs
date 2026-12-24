@@ -74,7 +74,7 @@ pub fn run(p: &Policy, model: &str, task: &str, log: &mut fs::File) -> Result<St
                         "model":model,"ephemeral":true,"environments":[],"isolatedDynamicTools":true,
                         "approvalPolicy":"never","dynamicTools":specs,
                         "baseInstructions":base,
-                        "developerInstructions":format!("Use restricted_apply_patch with a JSON patch string for edits when enabled. Only the supplied restricted tools are available. Paths are relative to {:?}. Write roots {:?}. Read roots {:?}. Allowed programs {:?}.",p.write[0],p.write,p.read,p.programs.keys())
+                        "developerInstructions":format!("Use restricted_lean_edit for Lean edits and immediate compiler feedback when enabled, or restricted_apply_patch for patches. Only the supplied restricted tools are available. Paths are relative to {:?}. Write roots {:?}. Read roots {:?}. Allowed programs {:?}.",p.write[0],p.write,p.read,p.programs.keys())
                     }}))?;
                 }
                 ("", Some(2)) => {
@@ -105,6 +105,9 @@ pub fn run(p: &Policy, model: &str, task: &str, log: &mut fs::File) -> Result<St
                 ("item/completed", _) if params["item"]["type"] == "agentMessage" => {
                     answer = params["item"]["text"].as_str().context("message")?.into();
                     event(log, json!({"message":answer}))?;
+                }
+                ("thread/tokenUsage/updated", _) => {
+                    event(log, json!({"usage":params["tokenUsage"]["total"]}))?
                 }
                 ("turn/completed", _) => {
                     ensure!(

@@ -3,7 +3,7 @@
  (include "base.lisp")
  (read "/opt/lean/lib/lean" "/srv/restricted/input")
  (write "/srv/restricted/work")
- (tools lean_check lake_build)
+ (tools lean_check lake_build lean_search lean_edit)
  (imports "Lean" "Init")
  (env ("LEAN_SYSROOT" "/opt/lean") ("PATH" "/opt/lean/bin") ("HOME" "/nonexistent"))
  (pins ("/srv/restricted/config/lakefile.toml" "TOML_SHA256")

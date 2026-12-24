@@ -15,7 +15,8 @@ pub fn fields(tool: &str) -> Option<&'static [&'static str]> {
     Some(match tool {
         "read_file" => &["path", "start", "end"],
         "list_dir" => &["path"],
-        "grep" => &["path", "pattern"],
+        "grep" | "lean_search" => &["path", "pattern"],
+        "lean_edit" => &["file", "text", "old"],
         "apply_patch" => &["patch"],
         "lean_check" => &["file"],
         "lake_build" => &["target"],
@@ -132,7 +133,7 @@ fn patch(p: &Policy, cwd: &Path, text: &str) -> Result<String> {
                                 lines.get(*i..*i + n) == Some(&c.old_lines)
                                     && (!c.is_end_of_file || i + n == lines.len())
                             })
-                            .context("chunk mismatch")?
+                            .with_context(|| format!("chunk mismatch in {} after line {at}, expected {:?}. Re-read the file before retrying.",path.display(), c.old_lines.first()))?
                     };
                     at = i + c.new_lines.len();
                     lines.splice(i..i + n, c.new_lines);
@@ -158,6 +159,51 @@ fn patch(p: &Policy, cwd: &Path, text: &str) -> Result<String> {
     }
     Ok("patch applied".into())
 }
+// Traverse by directory descriptor. Never follow links or open special files.
+fn search(p: &Policy, cwd: &Path, path: &str, pattern: &str) -> Result<String> {
+    let re = regex::Regex::new(pattern)?;
+    let mut pending = vec![p.resolve(cwd, path, false)?];
+    let mut output = String::new();
+    let mut count = 0;
+    while let Some(next) = pending.pop() {
+        if next.is_dir() {
+            let dir = open(p, &next, libc::O_DIRECTORY)?;
+            let mut children = vec![];
+            for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+                let entry = entry?;
+                let ty = entry.file_type()?;
+                let child = next.join(entry.file_name());
+                if ty.is_dir() || (ty.is_file() && child.extension().is_some_and(|x| x == "lean")) {
+                    children.push(child);
+                }
+            }
+            children.sort_unstable();
+            pending.extend(children.into_iter().rev());
+        } else {
+            ensure!(
+                next.extension().is_some_and(|x| x == "lean") && next.is_file(),
+                "expected Lean source"
+            );
+            let label = next.strip_prefix(cwd).unwrap_or(&next).display();
+            for (i, line) in read(p, &next)?.lines().enumerate() {
+                if re.is_match(line) {
+                    if count >= 200 || output.len() + line.len() > 32000 {
+                        output.push_str("Results truncated. Narrow the pattern or path.");
+                        return Ok(output);
+                    }
+                    output.push_str(&format!("{label}:{}:{line}\n", i + 1));
+                    count += 1;
+                }
+            }
+        }
+    }
+    Ok(if output.is_empty() {
+        "No matches".into()
+    } else {
+        output
+    })
+}
+
 pub fn dispatch(p: &Policy, name: &str, a: &Value) -> Result<String> {
     validate(p, name, a)?;
     let arg = |k: &str| a[k].as_str().with_context(|| format!("missing {k}"));
@@ -189,6 +235,34 @@ pub fn dispatch(p: &Policy, name: &str, a: &Value) -> Result<String> {
                 .collect::<std::io::Result<Vec<_>>>()?;
             names.sort();
             Ok(names.join("\n"))
+        }
+        "lean_search" => search(p, &cwd, arg("path")?, arg("pattern")?),
+        "lean_edit" => {
+            ensure!(
+                p.tools.contains("apply_patch") && p.tools.contains("lean_check"),
+                "requires apply_patch and lean_check"
+            );
+            let file = arg("file")?;
+            let target = p.resolve(&cwd, file, true)?;
+            ensure!(
+                target.extension().is_some_and(|x| x == "lean"),
+                "expected .lean file"
+            );
+            let text = arg("text")?;
+            let data = if let Some(old) = a["old"].as_str() {
+                let before = read(p, &target)?;
+                ensure!(
+                    !old.is_empty() && before.match_indices(old).take(2).count() == 1,
+                    "old must match exactly once. Re-read the source."
+                );
+                before.replacen(old, text, 1)
+            } else {
+                text.to_owned()
+            };
+            ensure!(data.len() <= 8 << 20, "file too large");
+            redirect(p, &target, Some(false))?.write_all(data.as_bytes())?;
+            dispatch(p, "lean_check", &serde_json::json!({"file":file}))
+                .context("file saved, check denied")
         }
         "apply_patch" => patch(p, &cwd, arg("patch")?),
         "lean_check" | "lake_build" | "exec_command" => {
@@ -226,6 +300,27 @@ pub fn dispatch(p: &Policy, name: &str, a: &Value) -> Result<String> {
                 let (ok, output) = sandbox::execute(p, &cwd, &cmds)?;
                 success = ok;
                 log.push_str(&output)
+            }
+            if name == "lean_check" {
+                let status = if !success {
+                    "Compilation failed. Fix the errors below."
+                } else if log.contains("sorryAx") || log.contains("declaration uses `sorry`") {
+                    "Incomplete proof. Replace sorry even though Lean exited successfully."
+                } else {
+                    "Compiled. Verify the intended statement and axioms."
+                };
+                let prefix = format!("{}/", cwd.display());
+                let diagnostics = log
+                    .lines()
+                    .filter(|l| l.contains("error:") || l.contains("error("))
+                    .take(12)
+                    .collect::<Vec<_>>();
+                let summary = if log.len() > 4000 && diagnostics.len() > 1 {
+                    diagnostics.join("\n") + "\n"
+                } else {
+                    String::new()
+                };
+                return Ok(format!("{status}\n{summary}{log}").replace(&prefix, ""));
             }
             Ok(log)
         }

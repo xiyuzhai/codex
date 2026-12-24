@@ -377,6 +377,12 @@ impl Policy {
                 "unknown or duplicate pin"
             );
         }
+        if p.tools.contains("lean_edit") {
+            ensure!(
+                p.tools.contains("apply_patch") && p.tools.contains("lean_check"),
+                "lean_edit requires apply_patch and lean_check"
+            );
+        }
         if p.tools.contains("lean_check") || p.tools.contains("lake_build") {
             ensure!(p.programs.contains_key("lean"), "missing lean program");
         }

@@ -21,6 +21,8 @@ fn fixture() -> (TempDir, Policy) {
     };
     for name in [
         "lean_check",
+        "lean_search",
+        "lean_edit",
         "lake_build",
         "read_file",
         "grep",
@@ -363,6 +365,24 @@ fn e_host() -> Result<()> {
         }
         ensure!(run(name, args)?.contains("theorem"), "expected theorem")
     }
+    for (args, expected) in [
+        (
+            json!({"file":"Demo.lean","old":"by trivial","text":"by sorry"}),
+            "Incomplete proof",
+        ),
+        (
+            json!({"file":"Demo.lean","old":"by sorry","text":"by exact false"}),
+            "Compilation failed",
+        ),
+        (
+            json!({"file":"Demo.lean","old":"by exact false","text":"by trivial"}),
+            "Compiled.",
+        ),
+    ] {
+        let output = run("lean_edit", args)?;
+        println!("{output}");
+        ensure!(output.starts_with(expected), "missing {expected}");
+    }
     for (name, args) in [
         ("lean_check", json!({"file":"Demo.lean"})),
         ("lake_build", json!({})),
@@ -498,5 +518,44 @@ fn e_policy_and_chains() -> Result<()> {
         assert!(p.resolve(w, "locked/input", false).is_ok());
         assert!(p.resolve(w, "locked/input", true).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn a_lean_tools() -> Result<()> {
+    let (d, mut p) = fixture();
+    let work = &p.write[0];
+    fs::create_dir(work.join("nested"))?;
+    fs::write(work.join("nested/Real.lean"), "α\nβ\n")?;
+    fs::write(d.path().join("Private.lean"), "α")?;
+    symlink(d.path(), work.join("link"))?;
+    symlink(d.path().join("Private.lean"), work.join("leak.lean"))?;
+    let found = tools::dispatch(&p, "lean_search", &json!({"path":".","pattern":"^α|^β"}))?;
+    assert_eq!(found, "nested/Real.lean:1:α\nnested/Real.lean:2:β\n");
+    for path in ["link", "leak.lean", "../Private.lean", "/etc"] {
+        let error =
+            tools::dispatch(&p, "lean_search", &json!({"path":path,"pattern":"."})).unwrap_err();
+        println!("search {path} refused: {error}");
+    }
+    for file in ["link/Private.lean", "leak.lean", "../Private.lean", "f"] {
+        let error =
+            tools::dispatch(&p, "lean_edit", &json!({"file":file,"text":"overwrite"})).unwrap_err();
+        println!("edit {file} refused: {error}");
+    }
+    assert_eq!(fs::read_to_string(d.path().join("Private.lean"))?, "α");
+    fs::write(work.join("f.lean"), "abc abc")?;
+    for old in ["abc", "missing", ""] {
+        assert!(
+            tools::dispatch(
+                &p,
+                "lean_edit",
+                &json!({"file":"f.lean","old":old,"text":"x"})
+            )
+            .is_err()
+        );
+    }
+    p.tools.remove("apply_patch");
+    assert!(tools::dispatch(&p, "lean_edit", &json!({"file":"f.lean","text":"x"})).is_err());
+    assert_eq!(fs::read_to_string(work.join("f.lean"))?, "abc abc");
     Ok(())
 }

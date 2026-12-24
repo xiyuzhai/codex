@@ -64,6 +64,21 @@ subagents, session resume, image viewer, arbitrary stdin or escalation flags.
 * apply_patch accepts standard Codex Add File and Update File hunks with
   exact context. Parent directories must exist. Moves and deletes are disabled.
   Multi-file writes are not transactional.
+* Optional lean_search takes path and a Rust regex pattern. It searches a
+  single Lean file or traverses a directory in sorted order for .lean files,
+  skipping symlinks. Narrow the query if results exceed 200 hits or about
+  32 KB. This tool can read all declared roots, including dependencies.
+* Optional lean_edit requires both apply_patch and lean_check. Pass file
+  and text to create or overwrite a .lean file. Include old to replace one
+  exact, unique substring instead. The edit persists even if the guard or
+  compiler rejects the source. The tool runs the same guarded lean_check
+  immediately. Both tools flag Lean failures and common sorry diagnostics,
+  and summarize errors before long output. Use an independent checker for
+  the required statement and axioms. A successful tool call only means
+  that the tool executed.
+* Events include cumulative token usage when supplied by the app server.
+  Use the last usage record for totals. Keep logs private as they also
+  contain tool arguments and file contents.
 * For Lean, edit lean.example.lisp. Pin the real compiler and Lake binaries
   with sha256sum, never elan shims. Supply three trusted configuration files
   and identical regular copies in the first write root. The runner checks

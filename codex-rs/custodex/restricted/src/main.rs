@@ -32,12 +32,17 @@ fn schema(name: &str) -> Value {
     let mut required = vec![];
     for &k in keys {
         props[k] = json!({"type":if matches!(k,"start"|"end"){"integer"}else{"string"}});
-        if !matches!(k, "start" | "end" | "target" | "workdir") {
+        if !matches!(k, "start" | "end" | "target" | "workdir" | "old") {
             required.push(k)
         }
     }
     json!({"type":"function","name":name,"description":match name{
  "apply_patch"=>"Codex *** Begin Patch / *** Add File: path or *** Update File: path / @@ / *** End Patch. No moves or deletions.",
+ "lean_search"=>"Recursive regex search in .lean files under path (directory or file), like rg -n. Use | for alternatives. First 200 matches or about 32 KB.",
+ "lean_edit"=>"Save and immediately compile a Lean file. Supply file and text for the complete new contents (creates or overwrites). For a targeted edit also supply old, an exact unique substring to replace with text. Changes persist on errors.",
+ "lean_check"=>"Compile a saved .lean file and return diagnostics and any #print output.",
+ "read_file"=>"Read numbered lines of a file. Optional start and end are 1-based inclusive.",
+ "list_dir"=>"List the immediate entries in a directory.",
  "grep"=>"Literal substring search within one file.",
  "exec_command"=>"Policy checked literal command. No shell or expansions.",
  _=>name},"parameters":{"type":"object","additionalProperties":false,"properties":props,"required":required}})
